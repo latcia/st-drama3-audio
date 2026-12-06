@@ -1,13 +1,26 @@
 import { initVoiceMap, saveTtsProviderSettings } from '../../tts/index.js';
-import { rewriteCues, sanitizeLabel, SILENCE_URL } from './lib.js';
-import { DEFAULT_CAPTURE, parseCast, resolveCastVoice } from './parser.js';
+import { AudioCacheStore } from './cache.js';
+import { clampSampling, DEFAULT_SAMPLING, rewriteCues, SAMPLING_PRESETS, sanitizeLabel, SILENCE_URL } from './lib.js';
+import { DEFAULT_CAPTURE, nameKey, parseCast, resolveCastVoice } from './parser.js';
 import { connectPanel, openPanel } from './panel.js';
 import { nativeText } from './readable.js';
+import { attachSfx, sfxSettings } from './sfx.js';
+
+export { clampSampling, DEFAULT_SAMPLING, SAMPLING_PRESETS };
 
 const ENDPOINT = 'http://127.0.0.1:8036';
 const credentials = new Map();
 const credentialPrefix = 'drama3-cast-credentials:';
 export const PROVIDER = 'Drama 3 Cast (Local)';
+
+function randomSeed() {
+    if (typeof globalThis.crypto?.getRandomValues === 'function') {
+        const buf = new Uint32Array(1);
+        globalThis.crypto.getRandomValues(buf);
+        return (buf[0] & 0x7fffffff) || 1;
+    }
+    return Math.floor(Math.random() * 0x7ffffffe) + 1;
+}
 
 function endpointUrl(value) {
     const url = new URL(value.trim());
@@ -24,19 +37,29 @@ export class Drama3TtsProvider {
     catalog = [];
     separator = ' ';
     controller = new AbortController();
-    audioCache = new Map();
+    audioCacheStore = new AudioCacheStore();
+    audioCache = this.audioCacheStore.memory;
+    inflightPrefetches = new Map();
     catalogVersion = '';
     presetVersioning = false;
     refreshGeneration = 0;
+    sfxLibrary = null;
 
     get settingsHtml() {
         return '<button type="button" class="menu_button" id="d3_open_panel">打开 Drama 3 配音台</button>';
     }
 
     async loadSettings(stored = {}) {
+        const legacySampling = !stored.samplingVersion &&
+            ((stored.temperature === 0.82 && stored.topP === 0.88) ||
+             (stored.temperature === 0.8 && stored.topP === 0.88));
+        const topK = !legacySampling && Number.isInteger(stored.topK) && stored.topK >= 0 && stored.topK <= 32768
+            ? stored.topK : DEFAULT_SAMPLING.topK;
         this.settings = {
             endpoint: stored.endpoint ?? ENDPOINT, voiceMap: stored.voiceMap ?? {},
             bindings: stored.bindings ?? {},
+            variantDefaults: (stored.variantDefaults && typeof stored.variantDefaults === 'object' && !Array.isArray(stored.variantDefaults))
+                ? { ...stored.variantDefaults } : {},
             defaultVoice: stored.defaultVoice ?? 'jok', narrator: stored.narrator ?? '',
             mode: stored.mode ?? (stored.narration === false ? 'labels' : 'all'),
             capture: { ...DEFAULT_CAPTURE, ...stored.capture },
@@ -44,6 +67,11 @@ export class Drama3TtsProvider {
             autoSubmit: stored.autoSubmit === true,
             submitScope: stored.submitScope === 'full' ? 'full' : 'dialogue',
             submitAutoplay: stored.submitAutoplay === true,
+            sfx: sfxSettings(stored.sfx),
+            samplingVersion: 2,
+            temperature: legacySampling ? DEFAULT_SAMPLING.temperature : clampSampling(stored.temperature, 0.1, 2.0, DEFAULT_SAMPLING.temperature),
+            topP: legacySampling ? DEFAULT_SAMPLING.topP : clampSampling(stored.topP, 0.05, 1.0, DEFAULT_SAMPLING.topP),
+            topK,
         };
         if (Array.isArray(stored.speakers) && !stored.bindings) {
             this.settings.legacyBindings = Object.fromEntries(stored.speakers.filter(s => s.name && s.voice).map(s => [s.name, s.voice]));
@@ -59,9 +87,17 @@ export class Drama3TtsProvider {
     }
 
     dispose() {
+        this.cancelPrefetches();
         this.controller.abort();
         clearInterval(this.syncTimer);
         connectPanel(null);
+    }
+
+    cancelPrefetches() {
+        for (const entry of this.inflightPrefetches.values()) {
+            try { entry.controller.abort(); } catch {}
+        }
+        this.inflightPrefetches.clear();
     }
 
     save() { saveTtsProviderSettings(); }
@@ -76,7 +112,13 @@ export class Drama3TtsProvider {
         } catch {
             throw new Error('浏览器未允许保存密钥，请允许本站本地存储后重试。');
         }
-        if (endpoint !== this.settings.endpoint) { this.catalog = []; this.catalogVersion = ''; this.audioCache.clear(); }
+        if (endpoint !== this.settings.endpoint) {
+            this.cancelPrefetches();
+            this.catalog = [];
+            this.catalogVersion = '';
+            this.audioCache.clear();
+            this.sfxLibrary = null;
+        }
         ++this.connectionGeneration;
         credentials.set(endpoint, saved);
         this.settings.endpoint = endpoint;
@@ -163,9 +205,30 @@ export class Drama3TtsProvider {
         return voice;
     }
 
+    contextHintText(ctx = (typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.() : null)) {
+        if (!ctx) return '';
+        const char = Array.isArray(ctx.characters) && ctx.characterId !== undefined
+            ? ctx.characters[ctx.characterId]
+            : null;
+        const parts = [
+            ctx.name2,
+            char?.name,
+            char?.description,
+            char?.personality,
+            char?.scenario,
+            ...(Array.isArray(char?.tags) ? char.tags : []),
+        ].filter(part => typeof part === 'string' && part.trim());
+        return parts.join('\n').slice(0, 8000);
+    }
+
     bindingSettings() {
-        const id = SillyTavern.getContext().chatId ?? '__current__';
-        return { ...this.settings, bindings: { ...this.settings.legacyBindings, ...this.settings.bindings[id] } };
+        const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.() : null;
+        const id = ctx?.chatId ?? '__current__';
+        return {
+            ...this.settings,
+            bindings: { ...this.settings.legacyBindings, ...this.settings.bindings[id] },
+            contextText: this.contextHintText(ctx),
+        };
     }
 
     setBindings(bindings) {
@@ -174,55 +237,269 @@ export class Drama3TtsProvider {
         this.save();
     }
 
-    parse(text) { return parseCast(text, this.settings); }
+    setChatVariant(groupObj, voiceId) {
+        const id = (typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.()?.chatId : null) ?? '__current__';
+        const next = { ...(this.settings.bindings[id] ?? {}) };
+        for (const existing of Object.keys(next)) {
+            if (groupObj.genericKeys.has(nameKey(existing))) delete next[existing];
+        }
+        if (voiceId) next[groupObj.key] = voiceId;
+        this.settings.bindings[id] = next;
+        this.save();
+    }
+
+    setVariantDefault(groupObj, voiceId) {
+        this.settings.variantDefaults = { ...(this.settings.variantDefaults ?? {}) };
+        if (!voiceId || voiceId === groupObj.variants[0]?.id) {
+            delete this.settings.variantDefaults[groupObj.key];
+        } else {
+            this.settings.variantDefaults[groupObj.key] = voiceId;
+        }
+        // Clear redundant per-chat override for this group so global default & card auto-match take effect cleanly
+        const id = (typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.()?.chatId : null) ?? '__current__';
+        if (this.settings.bindings[id]) {
+            const next = { ...this.settings.bindings[id] };
+            for (const existing of Object.keys(next)) {
+                if (groupObj.genericKeys.has(nameKey(existing))) delete next[existing];
+            }
+            this.settings.bindings[id] = next;
+        }
+        this.save();
+    }
+
+    /**
+     * @param {string} text Displayed message text
+     * @param {string} [raw] The raw message, which still holds <sfx> tags
+     */
+    parse(text, raw) {
+        const segments = parseCast(text, this.settings);
+        return this.settings.sfx?.enabled && typeof raw === 'string'
+            ? attachSfx(segments, raw, { fallback: this.settings.sfx.fallback }) : segments;
+    }
+
+    /** Library status from the bridge: {count, placeholders, entries, path?}. */
+    async refreshSfx(signal) {
+        const data = await (await this.request('/v1/sfx', { signal })).json();
+        this.sfxLibrary = data && Array.isArray(data.entries) ? data : null;
+        return this.sfxLibrary;
+    }
+
+    sfxIsLoop(id) {
+        return this.sfxLibrary?.entries.find(entry => entry.id === id)?.loop ?? true;
+    }
+
+    rawFor(text) {
+        if (!this.settings.sfx?.enabled) return undefined;
+        try {
+            const chat = SillyTavern.getContext().chat ?? [];
+            const found = chat.findLast(message => message.mes === text || message.extra?.display_text === text)?.mes;
+            return found ?? (typeof text === 'string' ? text : undefined);
+        } catch { return typeof text === 'string' ? text : undefined; }
+    }
 
     turns(segments, hostVoice = '') {
         const settings = this.bindingSettings();
         return segments.map(segment => {
             const match = resolveCastVoice(segment, settings, this.catalog, hostVoice);
-            // The direction goes out in the same request as its line. Clearing it
-            // here keeps a second turns() pass from prefixing it twice.
+            // Directions go out in the same request as their line. Clearing them
+            // here keeps a second turns() pass from prefixing/appending twice.
             const directive = segment.directive ? `${segment.directive} ` : '';
-            return { ...segment, ...match, directive: '',
-                text: rewriteCues(directive + segment.text, 'drama-3', this.settings.cues).trim() };
+            const trailing = segment.trailingDirective ? ` ${segment.trailingDirective}` : '';
+            return { ...segment, ...match, directive: '', trailingDirective: '',
+                text: rewriteCues(directive + segment.text + trailing, 'drama-3', this.settings.cues).trim() };
         });
     }
 
     // The native TTS host flattens line breaks after processText. Preserve the
     // script for its next generateTts call without making markers user-editable.
     async processText(text) {
-        const payload = JSON.stringify(this.parse(nativeText(text)));
+        const source = nativeText(text);
+        const payload = JSON.stringify(this.parse(source, this.rawFor(text) ?? source));
         return 'D3CAST:' + Array.from(new TextEncoder().encode(payload), b => b.toString(16).padStart(2, '0')).join('');
     }
 
     async generateTts(text, hostVoice) {
         await this.checkReady();
         const marker = /^D3CAST:((?:[a-f0-9]{2})+)$/i.exec(text.trim());
+        const source = marker ? '' : nativeText(text);
         const script = marker
             ? JSON.parse(new TextDecoder().decode(Uint8Array.from(marker[1].match(/../g), b => parseInt(b, 16))))
-            : this.parse(nativeText(text));
+            : this.parse(source, this.rawFor(text) ?? source);
         const turns = this.turns(script, hostVoice).filter(turn => turn.voice && turn.text);
         if (!turns.length) return SILENCE_URL;
         return this.speech(turns);
     }
 
-    async speech(turns, { stream = false, signal } = {}) {
-        const single = !stream && turns.length === 1 ? turns[0] : null;
-        const revision = single && this.catalog.find(item => item.id === single.voice)?.revision;
-        const key = revision ? JSON.stringify([single.voice, revision, single.text]) : '';
+    async clearAudioCache() {
+        this.cancelPrefetches();
+        await this.audioCacheStore.clear();
+    }
+
+    prepareSpeech(turns, { stream = false, seed = null, reroll = false } = {}) {
+        const hasSfx = Boolean(this.settings.sfx?.enabled && turns.some(turn => turn.sfx?.length));
+        // SFX are mixed after the full voice exists, so streams never carry them.
+        const mixing = !stream && hasSfx;
+        const body = { stream, turns: turns.map(({ voice, text, sfx }) => (mixing && sfx?.length ? { voice, text, sfx } : { voice, text })) };
+        if (mixing) Object.assign(body, { sfx_gain_db: this.settings.sfx.gainDb, sfx_mode: this.settings.sfx.mode ?? 'fixed' });
+        if (Number.isFinite(this.settings.temperature)) body.temperature = this.settings.temperature;
+        if (Number.isFinite(this.settings.topP)) body.top_p = this.settings.topP;
+        if (Number.isInteger(this.settings.topK)) body.top_k = this.settings.topK;
+        const resolvedSeed = Number.isInteger(seed) && seed >= 0 ? seed : (reroll ? randomSeed() : null);
+        if (resolvedSeed !== null) body.seed = resolvedSeed;
+
+        const sfxMode = this.settings.sfx?.mode ?? 'fixed';
+        // Single-turn non-random clips share a unified cache key across WAV and streamed PCM->WAV.
+        const cacheableSingle = turns.length === 1 && !(hasSfx && sfxMode === 'random') ? turns[0] : null;
+        const revision = cacheableSingle && this.catalog.find(item => item.id === cacheableSingle.voice)?.revision;
+        let endpoint = '';
+        try { endpoint = endpointUrl(this.settings.endpoint); } catch { endpoint = String(this.settings.endpoint ?? ''); }
+        const sfxKey = hasSfx && cacheableSingle ? { cues: cacheableSingle.sfx ?? [], gainDb: this.settings.sfx.gainDb } : null;
+        const key = !revision ? '' : JSON.stringify([
+            endpoint,
+            cacheableSingle.voice,
+            revision,
+            cacheableSingle.text,
+            sfxKey,
+            body.temperature ?? null,
+            body.top_p ?? null,
+            ...(body.top_k !== undefined && body.top_k !== 4097 ? [body.top_k] : []),
+        ]);
+        return {
+            body,
+            hasSfx,
+            mixing,
+            key,
+            bypassCache: reroll || resolvedSeed !== null,
+            canStreamSingle: turns.length === 1 && !hasSfx,
+        };
+    }
+
+    async hasCached(turns) {
+        const { key } = this.prepareSpeech(turns, { stream: false });
+        if (!key) return false;
+        return Boolean(await this.audioCacheStore.get(key));
+    }
+
+    async storeCachedAudio(key, blob) {
+        if (!key || !blob) return false;
+        return this.audioCacheStore.set(key, blob);
+    }
+
+    async awaitPrefetch(key, signal) {
+        const entry = key ? this.inflightPrefetches.get(key) : null;
+        if (!entry) return null;
         if (signal?.aborted) throw signal.reason;
-        const cached = key && this.audioCache.get(key);
-        if (cached) return new Response(cached, { headers: { 'Content-Type': 'audio/wav' } });
-        const response = await this.request('/v1/cast/speech', {
-            body: { stream, turns: turns.map(({ voice, text }) => ({ voice, text })) }, signal,
-        });
-        if (!key) return response;
-        const audio = await response.blob();
-        if (audio.size <= 2 * 1024 * 1024 && audio.type.startsWith('audio/')) {
-            if (this.audioCache.size >= 8) this.audioCache.delete(this.audioCache.keys().next().value);
-            this.audioCache.set(key, audio);
+        let onAbort;
+        try {
+            if (!signal) return await entry.promise;
+            return await new Promise((resolve, reject) => {
+                onAbort = () => reject(signal.reason);
+                signal.addEventListener('abort', onAbort, { once: true });
+                entry.promise.then(resolve, () => resolve(null));
+            });
+        } finally {
+            if (onAbort && signal) signal.removeEventListener('abort', onAbort);
         }
-        return new Response(audio);
+    }
+
+    async speech(turns, { stream = false, signal, seed = null, reroll = false } = {}) {
+        const { body, key, bypassCache } = this.prepareSpeech(turns, { stream, seed, reroll });
+        if (signal?.aborted) throw signal.reason;
+        const cacheKey = stream ? '' : key;
+        const cached = !bypassCache && cacheKey ? await this.audioCacheStore.get(cacheKey) : null;
+        if (cached) return new Response(cached, { headers: { 'Content-Type': cached.type || 'audio/wav' } });
+        if (!bypassCache && cacheKey && this.inflightPrefetches.has(cacheKey)) {
+            const prefetched = await this.awaitPrefetch(cacheKey, signal);
+            if (prefetched) return new Response(prefetched, { headers: { 'Content-Type': prefetched.type || 'audio/wav' } });
+        }
+        const response = await this.request('/v1/cast/speech', { body, signal });
+        if (!cacheKey) return response;
+        const audio = await response.blob();
+        await this.audioCacheStore.set(cacheKey, audio);
+        return new Response(audio, { headers: { 'Content-Type': audio.type || 'audio/wav' } });
+    }
+
+    /**
+     * Resolve a turn for immediate playback:
+     * - Cache hit: returns cached WAV immediately (stream=false).
+     * - Cache miss on single turn without SFX: streams SSE PCM for low TTFT and returns cacheKey for post-stream WAV persistence.
+     * - Otherwise (SFX mixing or multi-turn): uses non-streaming WAV synthesis.
+     */
+    async speechPlayable(turns, { signal, seed = null, reroll = false, preferStream = true } = {}) {
+        const spec = this.prepareSpeech(turns, { stream: false, seed, reroll });
+        if (signal?.aborted) throw signal.reason;
+        if (!spec.bypassCache && spec.key) {
+            const cached = await this.audioCacheStore.get(spec.key);
+            if (cached) {
+                return {
+                    response: new Response(cached, { headers: { 'Content-Type': cached.type || 'audio/wav' } }),
+                    stream: false,
+                    fromCache: true,
+                    cacheKey: spec.key,
+                };
+            }
+            if (this.inflightPrefetches.has(spec.key)) {
+                const prefetched = await this.awaitPrefetch(spec.key, signal);
+                if (prefetched) {
+                    return {
+                        response: new Response(prefetched, { headers: { 'Content-Type': prefetched.type || 'audio/wav' } }),
+                        stream: false,
+                        fromCache: true,
+                        cacheKey: spec.key,
+                    };
+                }
+            }
+        }
+        if (preferStream && spec.canStreamSingle) {
+            const streamSpec = this.prepareSpeech(turns, { stream: true, seed, reroll });
+            const response = await this.request('/v1/cast/speech', { body: streamSpec.body, signal });
+            return {
+                response,
+                stream: true,
+                fromCache: false,
+                cacheKey: streamSpec.key,
+            };
+        }
+        const response = await this.speech(turns, { stream: false, signal, seed, reroll });
+        return {
+            response,
+            stream: false,
+            fromCache: false,
+            cacheKey: '',
+        };
+    }
+
+    /** Background non-streaming prefetch of the next single turn into the two-tier audio cache. */
+    async prefetch(turns, { signal } = {}) {
+        if (!Array.isArray(turns) || turns.length !== 1) return null;
+        const spec = this.prepareSpeech(turns, { stream: false });
+        if (!spec.key || signal?.aborted) return null;
+        if (await this.audioCacheStore.get(spec.key)) return null;
+        const existing = this.inflightPrefetches.get(spec.key);
+        if (existing) return existing.promise;
+
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        const promise = (async () => {
+            try {
+                const response = await this.request('/v1/cast/speech', { body: spec.body, signal: controller.signal });
+                const audio = await response.blob();
+                if (controller.signal.aborted) return null;
+                await this.audioCacheStore.set(spec.key, audio);
+                return audio;
+            } catch {
+                return null;
+            } finally {
+                signal?.removeEventListener('abort', onAbort);
+                if (this.inflightPrefetches.get(spec.key)?.controller === controller) {
+                    this.inflightPrefetches.delete(spec.key);
+                }
+            }
+        })();
+        this.inflightPrefetches.set(spec.key, { controller, promise });
+        return promise;
     }
 
     async previewTtsVoice(voice) {

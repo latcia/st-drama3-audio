@@ -34,18 +34,11 @@ export function visibleText(element, live = element?.isConnected) {
     return chunks.join('').replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-export function messageText(index, content = null) {
+export function messageText(index, _content = null) {
     const context = SillyTavern.getContext();
-    const message = context.chat?.[index];
-    if (!message) return '';
-    const owned = ownedMessages.get(Number(index));
-    const managed = window.__TAURITAVERN__?.api?.chatSurface?.isManagedOwnershipRequired?.();
-    const nodes = content ? [content] : owned?.message === message ? [owned.content] : managed ? []
-        : [...document.querySelectorAll(`#chat .mes[mesid="${Number(index)}"] .mes_text`)];
-    const node = nodes.find(element => displayed(element));
-    if (node) return visibleText(node);
-    // Do not reconstruct display-only regex/CSS from raw message data.
-    throw new Error(`第 ${Number(index) + 1} 条回复还没有可读取的显示正文，请先在聊天中显示它。`);
+    const message = context.chat?.[Number(index)];
+    if (!message || typeof message.mes !== 'string') return '';
+    return message.mes;
 }
 
 export function displayed(element) {
@@ -62,7 +55,8 @@ export function nativeText(text) {
     const chat = SillyTavern.getContext().chat ?? [];
     const index = chat.findLastIndex(message => message.mes === text || message.extra?.display_text === text);
     if (index >= 0) return messageText(index);
-    throw new Error('宿主朗读没有提供可定位的正文，请从配音台播放当前回复。');
+    if (typeof text === 'string' && text.trim()) return text;
+    return '';
 }
 
 export function visibleNode(node, root) {

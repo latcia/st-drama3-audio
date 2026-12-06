@@ -1,14 +1,20 @@
 import { splitIntoChunks } from './lib.js';
 import { parseCast } from './parser.js';
 import { messageText } from './readable.js';
+import { attachSfx, splitSfx } from './sfx.js';
 
-export function submissionTurns(provider, text, scope) {
-    const segments = parseCast(text, { ...provider.settings, mode: scope === 'full' ? 'all' : 'quotes' });
+export function submissionTurns(provider, text, scope, raw) {
+    let segments = parseCast(text, { ...provider.settings, mode: scope === 'full' ? 'all' : 'quotes' });
+    if (provider.settings.sfx?.enabled && typeof raw === 'string') {
+        segments = attachSfx(segments, raw, { fallback: provider.settings.sfx.fallback });
+    }
     return provider.turns(segments).filter(turn => turn.voice && turn.text).flatMap(turn => {
         const parts = splitIntoChunks(turn.text, { first: 260, max: 260 });
         // Keep even an unpunctuated run under the bridge request limit.
-        return parts.flatMap(part => part.match(/[\s\S]{1,1000}/gu))
-            .map(text => text.trim()).filter(Boolean).map(text => ({ ...turn, text }));
+        const pieces = parts.flatMap(part => part.match(/[\s\S]{1,1000}/gu)).map(text => text.trim()).filter(Boolean);
+        if (!turn.sfx?.length) return pieces.map(text => ({ ...turn, text }));
+        const cues = splitSfx(turn.sfx, pieces, id => provider.sfxIsLoop?.(id) ?? true);
+        return pieces.map((text, index) => ({ ...turn, text, sfx: cues[index] }));
     });
 }
 
@@ -54,7 +60,7 @@ export class SubmissionQueue {
                 report('waiting', '正在准备分段…');
                 if (!job.provider.catalog.length) await job.provider.refresh(signal);
                 if (signal.aborted) break;
-                const turns = submissionTurns(job.provider, job.text, job.scope);
+                const turns = submissionTurns(job.provider, job.text, job.scope, job.message?.mes);
                 if (!turns.length) throw new Error('这条回复没有可提交的内容。');
                 for (const turn of turns) {
                     report('waiting', '正在分段提交…', `已返回 ${returned} / ${turns.length} 段`);
@@ -97,13 +103,22 @@ export class SubmissionQueue {
     appendClip(job, turn, blob, index) {
         const row = document.createElement('div');
         row.className = 'd3-result-clip';
+        const head = document.createElement('div');
+        head.className = 'd3-result-clip-head';
         const label = document.createElement('span');
         label.textContent = `${index}. ${turn.speaker ?? (turn.narration ? '旁白' : '对白')} · ${turn.text}`;
+        const rerollBtn = document.createElement('button');
+        rerollBtn.type = 'button';
+        rerollBtn.className = 'd3-reroll';
+        rerollBtn.textContent = '↻ 重配';
+        rerollBtn.title = '换随机 Seed 重新生成这句并覆盖缓存';
+        head.append(label, rerollBtn);
+
         const audio = document.createElement('audio');
-        const url = URL.createObjectURL(blob);
+        const clip = { audio, url: URL.createObjectURL(blob), rerollController: null };
         audio.controls = true;
         audio.preload = 'none';
-        audio.src = url;
+        audio.src = clip.url;
         audio.setAttribute('aria-label', '播放第 ' + index + ' 段');
         audio.addEventListener('play', () => {
             if (this.audio !== audio) {
@@ -118,9 +133,40 @@ export class SubmissionQueue {
             this.audio = null;
             this.playNext();
         });
-        row.append(label, audio);
+
+        rerollBtn.addEventListener('click', async () => {
+            if (clip.rerollController) return;
+            const controller = new AbortController();
+            clip.rerollController = controller;
+            rerollBtn.disabled = true;
+            rerollBtn.textContent = '重配中…';
+            try {
+                const response = await job.provider.speech([turn], { signal: controller.signal, reroll: true });
+                const fresh = await response.blob();
+                if (controller.signal.aborted) return;
+                if (!fresh.size || !fresh.type.startsWith('audio/')) throw new Error('服务未返回有效音频。');
+                const nextUrl = URL.createObjectURL(fresh);
+                audio.pause();
+                URL.revokeObjectURL(clip.url);
+                clip.url = nextUrl;
+                audio.src = nextUrl;
+                audio.load();
+                this.report('complete', '重配完成', `第 ${index} 段已换 Seed 更新`);
+                audio.play().catch(() => {});
+            } catch (error) {
+                if (!controller.signal.aborted) {
+                    this.report('error', error.message || '重配失败');
+                }
+            } finally {
+                if (clip.rerollController === controller) clip.rerollController = null;
+                rerollBtn.disabled = false;
+                rerollBtn.textContent = '↻ 重配';
+            }
+        });
+
+        row.append(head, audio);
         job.result.append(row);
-        job.clips.push({ audio, url });
+        job.clips.push(clip);
         if (job.autoplay) {
             this.playback.push({ job, audio });
             this.playNext();
@@ -173,15 +219,51 @@ export class SubmissionQueue {
 
     release(job) {
         this.playback = this.playback.filter(clip => clip.job !== job);
-        for (const { audio, url } of job.clips) {
-            if (this.audio === audio) this.audio = null;
-            audio.pause();
-            audio.removeAttribute('src');
-            audio.load();
-            URL.revokeObjectURL(url);
+        for (const clip of job.clips) {
+            clip.rerollController?.abort();
+            clip.rerollController = null;
+            if (this.audio === clip.audio) this.audio = null;
+            clip.audio.pause();
+            clip.audio.removeAttribute('src');
+            clip.audio.load();
+            URL.revokeObjectURL(clip.url);
         }
         job.result.remove();
         this.playNext();
+    }
+
+    invalidateMessage(mesid, message = null) {
+        if (mesid === null || mesid === undefined || Number.isNaN(Number(mesid))) {
+            this.clear();
+            return;
+        }
+        const targetIndex = Number(mesid);
+        const keptPending = [];
+        for (const job of this.pending) {
+            if (job.index === targetIndex || (message && job.message === message)) this.forget(job);
+            else keptPending.push(job);
+        }
+        this.pending = keptPending;
+
+        if (this.current && (this.current.index === targetIndex || (message && this.current.message === message))) {
+            this.forget(this.current);
+            this.worker?.abort();
+            this.worker = null;
+            this.current = null;
+        }
+
+        const keptHistory = [];
+        for (const job of this.history) {
+            if (job.index === targetIndex || (message && job.message === message)) {
+                this.forget(job);
+                this.release(job);
+            } else {
+                keptHistory.push(job);
+            }
+        }
+        this.history = keptHistory;
+        if (message) this.seen.delete(message);
+        if (!this.worker && this.pending.length) void this.run();
     }
 
     clear() {

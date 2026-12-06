@@ -1,74 +1,185 @@
-import { activeProvider, mountPanel, playPoint } from './panel.js';
-import { parseCast } from './parser.js';
-import { messageText, visibleNode, displayed, bindMessageContent } from './readable.js';
+import { activeMessageIndex, activeProvider, mountPanel, playMessage, playPoint } from './panel.js';
+import { messageText, visibleNode, displayed, bindMessageContent, visibleText } from './readable.js';
 
 let mounted = false;
 
-function decorate(content, mesid) {
-    if (!displayed(content)) return;
-    const owner = activeProvider();
-    if (!owner) return;
-    const message = SillyTavern.getContext().chat?.[mesid];
-    if (!message || message.is_system || message.is_user || typeof message.mes !== 'string') return;
-    const raw = message.mes;
-    const ranges = parseCast(messageText(mesid, content), owner.settings).filter(part => part.clickable);
-    const candidates = new Map();
-    for (const part of ranges) {
-        if (!candidates.has(part.text)) candidates.set(part.text, []);
-        candidates.get(part.text).push(part);
-    }
-    if (!candidates.size) return;
-    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-            return !visibleNode(node, content) || node.parentElement?.closest('a, button, code, pre, script, style, textarea, iframe, [hidden]')
-                ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
-        },
-    });
-    const nodes = [];
-    while (walker.nextNode()) nodes.push(walker.currentNode);
+/**
+ * Match parsed clickable dialogue segments against visible DOM text nodes.
+ * Prefers exact part.text; falls back to non-empty part.plainText when display
+ * regex hides voice cues or angle tags. Keeps exact occurrence parity to avoid
+ * mis-attaching onto unrelated prose.
+ * @param {{data: string}[]} nodes
+ * @param {object[]} ranges
+ */
+export function matchDisplayNodes(nodes, ranges) {
     const byNode = new Map();
-    for (const [needle, parts] of candidates) {
+    if (!nodes.length || !ranges.length) return byNode;
+
+    let fullText = '';
+    const nodeSpans = [];
+    for (const node of nodes) {
+        const data = String(node?.data ?? '');
+        const start = fullText.length;
+        fullText += data;
+        nodeSpans.push({ node, start, end: fullText.length });
+    }
+    if (!fullText) return byNode;
+
+    const occupied = [];
+    const findHits = needle => {
         const hits = [];
-        for (const node of nodes) {
-            for (let at = node.data.indexOf(needle); at >= 0; at = node.data.indexOf(needle, at + needle.length)) {
-                hits.push({ node, at });
+        const step = Math.max(1, needle.length);
+        for (let at = fullText.indexOf(needle); at >= 0; at = fullText.indexOf(needle, at + step)) {
+            const end = at + needle.length;
+            if (occupied.some(span => at < span.end && end > span.start)) continue;
+            hits.push({ start: at, end });
+        }
+        return hits;
+    };
+    const commit = (parts, hits) => {
+        hits.forEach(({ start, end }, index) => {
+            occupied.push({ start, end });
+            for (const seg of nodeSpans) {
+                if (seg.end <= start || seg.start >= end) continue;
+                const localStart = Math.max(0, start - seg.start);
+                const localEnd = Math.min(seg.end - seg.start, end - seg.start);
+                if (localEnd <= localStart) continue;
+                if (!byNode.has(seg.node)) byNode.set(seg.node, []);
+                byNode.get(seg.node).push({
+                    at: localStart,
+                    needle: seg.node.data.slice(localStart, localEnd),
+                    part: parts[index],
+                });
+            }
+        });
+    };
+
+    const runPass = (items, getNeedle) => {
+        const groups = new Map();
+        const passthrough = [];
+        for (const part of items) {
+            const needle = getNeedle(part);
+            if (!needle) {
+                passthrough.push(part);
+                continue;
+            }
+            if (!groups.has(needle)) groups.set(needle, []);
+            groups.get(needle).push(part);
+        }
+        const remaining = [...passthrough];
+        for (const [needle, parts] of groups) {
+            const hits = findHits(needle);
+            if (hits.length === parts.length) commit(parts, hits);
+            else remaining.push(...parts);
+        }
+        return remaining;
+    };
+
+    let unmatched = runPass(ranges, part => String(part.rawText ?? part.text ?? '').trim());
+    unmatched = runPass(unmatched, part => {
+        const raw = String(part.rawText ?? part.text ?? '').trim();
+        const dom = String(part.domText ?? '').trim();
+        return dom && dom !== raw ? dom : '';
+    });
+    runPass(unmatched, part => {
+        const raw = String(part.rawText ?? part.text ?? '').trim();
+        const dom = String(part.domText ?? '').trim();
+        const plain = String(part.plainText ?? '').trim();
+        return plain && plain !== raw && plain !== dom ? plain : '';
+    });
+
+    return byNode;
+}
+
+function updateMessageButtonState(button, mesid) {
+    const playing = activeMessageIndex() === Number(mesid);
+    button.dataset.d3Playing = playing ? 'true' : 'false';
+    button.textContent = playing ? '■ 停止配音' : '▶ 播放本楼';
+    button.title = playing ? '停止本楼配音' : '播放本楼全部台词并定位到配音台';
+    button.setAttribute('aria-pressed', String(playing));
+}
+
+function attachMessageButton(mesElement, mesid) {
+    if (!mesElement) return null;
+    const message = SillyTavern.getContext().chat?.[mesid];
+    if (!message || message.is_system || message.is_user || typeof message.mes !== 'string' || !message.mes.trim()) {
+        return null;
+    }
+    const bar = mesElement.querySelector('.extraMesButtons') || mesElement.querySelector('.mes_buttons');
+    if (!bar) return null;
+    const existing = bar.querySelector('.d3-mes-play');
+    if (existing) existing.remove();
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'd3-mes-play mes_button interactable';
+    button.dataset.d3Mesid = String(mesid);
+    updateMessageButtonState(button, mesid);
+    button.addEventListener('click', event => {
+        event.stopPropagation();
+        playMessage(mesid, button);
+    });
+    bar.prepend(button);
+    return () => button.remove();
+}
+
+function syncAllMessageButtons() {
+    for (const button of document.querySelectorAll('.d3-mes-play[data-d3-mesid]')) {
+        updateMessageButtonState(button, Number(button.dataset.d3Mesid));
+    }
+}
+
+function decorate(content, mesid) {
+    const mesElement = content?.closest?.('.mes') ?? null;
+    const removeHeaderBtn = attachMessageButton(mesElement, mesid);
+    const created = [];
+    if (displayed(content)) {
+        const owner = activeProvider();
+        const message = SillyTavern.getContext().chat?.[mesid];
+        if (owner && message && !message.is_system && !message.is_user && typeof message.mes === 'string') {
+            const raw = messageText(mesid);
+            const ranges = owner.parse(raw, raw).filter(part => part.clickable);
+            if (ranges.length) {
+                const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
+                    acceptNode(node) {
+                        return !visibleNode(node, content) || node.parentElement?.closest('a, button, code, pre, script, style, textarea, iframe, [hidden]')
+                            ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+                    },
+                });
+                const nodes = [];
+                while (walker.nextNode()) nodes.push(walker.currentNode);
+                const byNode = matchDisplayNodes(nodes, ranges);
+                for (const [node, matches] of byNode) {
+                    matches.sort((a, b) => a.at - b.at || b.needle.length - a.needle.length);
+                    const text = node.data;
+                    const fragment = document.createDocumentFragment();
+                    let offset = 0;
+                    for (const match of matches) {
+                        if (match.at < offset) continue;
+                        fragment.append(text.slice(offset, match.at));
+                        const button = document.createElement('button');
+                        button.type = 'button';
+                        button.className = 'd3-inline';
+                        button.dataset.d3Line = '';
+                        button.title = '点击播放这句 · Alt + 点击换 Seed 重配';
+                        button.textContent = match.needle;
+                        button.addEventListener('click', event => {
+                            event.stopPropagation();
+                            if (SillyTavern.getContext().chat?.[mesid] === message && message.mes === raw) {
+                                playPoint(match.part, button, { reroll: event.altKey, mesid });
+                            }
+                        });
+                        fragment.append(button);
+                        created.push(button);
+                        offset = match.at + match.needle.length;
+                    }
+                    fragment.append(text.slice(offset));
+                    node.replaceWith(fragment);
+                }
             }
         }
-        // If formatting splits a quote or identical prose occurs outside the
-        // quote, use the dialogue list rather than guessing its location.
-        if (hits.length !== parts.length) continue;
-        hits.forEach(({ node, at }, index) => {
-            if (!byNode.has(node)) byNode.set(node, []);
-            byNode.get(node).push({ at, needle, part: parts[index] });
-        });
-    }
-    const created = [];
-    for (const [node, matches] of byNode) {
-        matches.sort((a, b) => a.at - b.at || b.needle.length - a.needle.length);
-        const text = node.data;
-        const fragment = document.createDocumentFragment();
-        let offset = 0;
-        for (const match of matches) {
-            if (match.at < offset) continue;
-            fragment.append(text.slice(offset, match.at));
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'd3-inline';
-            button.dataset.d3Line = '';
-            button.title = '只生成并播放这句';
-            button.textContent = match.needle;
-            button.addEventListener('click', event => {
-                event.stopPropagation();
-                if (SillyTavern.getContext().chat?.[mesid] === message && message.mes === raw) playPoint(match.part, button);
-            });
-            fragment.append(button);
-            created.push(button);
-            offset = match.at + match.needle.length;
-        }
-        fragment.append(text.slice(offset));
-        node.replaceWith(fragment);
     }
     return () => {
+        removeHeaderBtn?.();
         for (const button of created) {
             const parent = button.parentNode;
             button.replaceWith(document.createTextNode(button.textContent));
@@ -81,6 +192,7 @@ export function mountSurface() {
     if (mounted) return;
     mounted = true;
     mountPanel();
+    document.addEventListener('d3-playback-message', syncAllMessageButtons);
     const api = window.__TAURITAVERN__?.api?.chatSurface;
     if (api?.isManagedOwnershipRequired?.()) {
         try {
@@ -117,8 +229,8 @@ export function mountSurface() {
             const content = [...message.querySelectorAll('.mes_text')].find(node => displayed(node));
             if (!content || !message.hasAttribute('mesid')) continue;
             const id = Number(message.getAttribute('mesid'));
-            const raw = SillyTavern.getContext().chat?.[id]?.mes;
-            const displayText = messageText(id, content);
+            const raw = messageText(id);
+            const displayText = visibleText(content);
             const old = tracked.get(content);
             if (old?.raw === raw && old.displayed === displayText && !force) continue;
             old?.cleanup?.();
@@ -135,5 +247,9 @@ export function mountSurface() {
     document.addEventListener('d3-cast-provider', () => scan(chat, true));
     document.addEventListener('d3-cast-capture', () => scan(chat, true));
     scan(chat);
-    window.addEventListener('pagehide', () => { observer.disconnect(); cancelAnimationFrame(refreshFrame); }, { once: true });
+    window.addEventListener('pagehide', () => {
+        observer.disconnect();
+        cancelAnimationFrame(refreshFrame);
+        document.removeEventListener('d3-playback-message', syncAllMessageButtons);
+    }, { once: true });
 }

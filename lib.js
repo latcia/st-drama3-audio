@@ -26,6 +26,19 @@ export const MODEL_PRICES = Object.freeze({ 's2.1-pro-free': 0, 's2.1-pro': 15, 
 /** Speaker voice meaning "don't read this speaker's lines". */
 export const MUTED = '__muted__';
 
+export const SAMPLING_PRESETS = Object.freeze({
+    steady: Object.freeze({ label: '稳健清晰', temperature: 0.85, topP: 0.88, topK: 4097 }),
+    natural: Object.freeze({ label: '自然灵动', temperature: 0.95, topP: 0.90, topK: 4097 }),
+    expressive: Object.freeze({ label: '高张力演出', temperature: 1.0, topP: 0.90, topK: 4097 }),
+});
+export const DEFAULT_SAMPLING = SAMPLING_PRESETS.natural;
+
+export function clampSampling(value, min, max, fallback) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.round(Math.max(min, Math.min(max, num)) * 100) / 100;
+}
+
 export const DEFAULT_SETTINGS = Object.freeze({
     voiceMap: {},
     model: 's2.1-pro-free',
@@ -475,13 +488,24 @@ export function cueInstruction(model) {
 // comments, markdown tables, HTML block elements and any tags the user lists.
 // Remaining inline tags are stripped to their words, except Drama 3's.
 
-const REASONING_RE = /<(think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi;
+const REASONING_RE = /<(think|thinking|reasoning|analysis|cot|think_nya|report_nya)\b[^>]*~?>[\s\S]*?(?:<\/\1~?>|$)/gi;
 const FENCE_RE = /(```|~~~)[\s\S]*?(?:\1|$)/g;
 const COMMENT_RE = /<!--[\s\S]*?(?:-->|$)/g;
 const TABLE_ROW_RE = /^[ \t]*\|.*\|[ \t]*$\n?/gm;
-const BLOCK_TAGS = Object.freeze(['div', 'details', 'table', 'section', 'aside', 'pre', 'style', 'script', 'figure',
-    'iframe', 'svg', 'form', 'select', 'nav', 'header', 'footer']);
+export const SYSTEM_BLOCK_TAGS = Object.freeze([
+    'update', 'updatevariable', 'options', 'selection', 'status_current_variable',
+    'infobox', 'status', 'stats', 'statusbar', 'status_bar',
+    'summary', 'comment', 'thought', 'os', 'background',
+]);
+const BLOCK_TAGS = Object.freeze([
+    'div', 'details', 'table', 'section', 'aside', 'pre', 'style', 'script', 'figure',
+    'iframe', 'svg', 'form', 'select', 'nav', 'header', 'footer',
+    ...SYSTEM_BLOCK_TAGS,
+]);
 const INLINE_TAG_RE = new RegExp(`<\/?(?!(?:${DRAMA_TAGS.join('|')})\\b)[a-zA-Z][^>]*>`, 'g');
+const INLINE_TAG_KEEP_SFX_RE = new RegExp(`<\/?(?!(?:${DRAMA_TAGS.join('|')}|sfx)\\b)[a-zA-Z][^>]*>`, 'gi');
+const TRANSLATION_HEADER_RE = /^\s*(?:\*\*|__)?(?:译文|翻译|中文译文|中文翻译|translation)(?:\*\*|__)?\s*[:：]/iu;
+const SPEAKER_HEADER_RE = /^\s*(?:\*\*|__)?([\p{L}\p{N}][\p{L}\p{N} .’'_-]{0,39}?)(?:\*\*|__)?\s*[:：](?!\/\/)\s*/u;
 const MD_LINK_RE = /\[([^\]\n]+)\]\([^)\n]*\)/g;
 
 /** @param {string} s */
@@ -530,19 +554,61 @@ export function removeTagBlocks(text, names) {
 }
 
 /**
+ * Strips translation sections ("译文：/翻译：/中文译文：/中文翻译：/Translation:")
+ * until the next speaker/narration label or a blank line after translation content.
  * @param {string} text
- * @param {{skipMarkup?: boolean, extraTags?: string[]}} [options]
  */
-export function removeUnspoken(text, { skipMarkup = true, extraTags = [] } = {}) {
+function stripTranslationBlocks(text) {
+    const lines = String(text).split(/\r?\n/);
+    const kept = [];
+    let skipping = false;
+    let sawContent = false;
+    for (const line of lines) {
+        if (TRANSLATION_HEADER_RE.test(line)) {
+            skipping = true;
+            sawContent = Boolean(line.replace(TRANSLATION_HEADER_RE, '').trim());
+            continue;
+        }
+        if (skipping) {
+            if (!line.trim()) {
+                if (sawContent) {
+                    skipping = false;
+                    sawContent = false;
+                    kept.push(line);
+                }
+                continue;
+            }
+            if (SPEAKER_HEADER_RE.test(line)) {
+                skipping = false;
+                sawContent = false;
+                kept.push(line);
+                continue;
+            }
+            sawContent = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    return kept.join('\n');
+}
+
+/**
+ * @param {string} text
+ * @param {{skipMarkup?: boolean, extraTags?: string[], keepSfx?: boolean}} [options]
+ */
+export function removeUnspoken(text, { skipMarkup = true, extraTags = [], keepSfx = false } = {}) {
     let out = String(text).replace(REASONING_RE, '');
     if (skipMarkup) {
         out = out.replace(FENCE_RE, '\n').replace(COMMENT_RE, ' ');
         out = removeTagBlocks(out, [...BLOCK_TAGS, ...extraTags]);
         out = out.replace(TABLE_ROW_RE, '');
-    } else if (extraTags.length) {
-        out = removeTagBlocks(out, extraTags);
+    } else {
+        const mvuTags = ['update', 'updatevariable', 'options', 'selection', 'status_current_variable'];
+        out = removeTagBlocks(out, [...mvuTags, ...extraTags]);
     }
-    return out.replace(INLINE_TAG_RE, '').replace(MD_LINK_RE, '$1').replace(/\n{3,}/g, '\n\n').trim();
+    out = out.replace(keepSfx ? INLINE_TAG_KEEP_SFX_RE : INLINE_TAG_RE, '').replace(MD_LINK_RE, '$1');
+    out = stripTranslationBlocks(out);
+    return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 
 // Dialogue only. Quoted text is dialogue anywhere. A speaker line without

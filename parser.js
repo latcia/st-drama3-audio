@@ -1,7 +1,23 @@
-import { removeUnspoken } from './lib.js';
+import { DRAMA_TAGS, removeUnspoken, SYSTEM_BLOCK_TAGS } from './lib.js';
+import { stripSfxTags } from './sfx.js';
 
 export const QUOTES = { cn: ['“', '”'], en: ['"', '"'], jp: ['「', '」'], jpDouble: ['『', '』'] };
 export const DEFAULT_CAPTURE = { cn: true, en: true, jp: true, jpDouble: true };
+const DRAMA_TAG_RE = new RegExp(`</?(?:${DRAMA_TAGS.join('|')})>`, 'gi');
+const INLINE_CUE_RE = / ?\[[^\[\]\n]{1,80}\](?!\()/g;
+
+export function toDomText(text) {
+    return stripSfxTags(String(text ?? ''))
+        .replace(DRAMA_TAG_RE, '')
+        .trim();
+}
+
+export function toPlainText(text) {
+    return toDomText(text)
+        .replace(INLINE_CUE_RE, '')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+}
 
 export function nameKey(value) {
     return String(value ?? '').normalize('NFKC').trim().toLowerCase();
@@ -63,6 +79,21 @@ export function quoteRanges(text, capture = DEFAULT_CAPTURE) {
 // It belongs to the following line and is sent with it, never read as narration.
 const DIRECTIVE_BLOCK = /\[[^\[\]\n]{1,80}\](?!\()/;
 const DIRECTIVE_TAIL = /\[[^\[\]\n]{1,80}\](?!\()$/;
+const INLINE_SPEAKER_EXPLICIT = /^\s*\[\s*(?:(?:speaker|sp)\s*[:：]\s*|@\s*)([\p{L}\p{N}][\p{L}\p{N} .’'_-]{0,39}?)\s*(?:[|｜]\s*([^\[\]\n]*?))?\s*\]\s*/iu;
+const INLINE_SPEAKER_PIPE = /^\s*\[\s*([\p{L}\p{N}][\p{L}\p{N} .’'_-]{0,39}?)\s*[|｜]\s*([^\[\]\n]*?)\s*\]\s*/u;
+
+export function extractInlineSpeaker(text) {
+    const source = String(text ?? '');
+    const match = INLINE_SPEAKER_EXPLICIT.exec(source) ?? INLINE_SPEAKER_PIPE.exec(source);
+    if (!match) return { speaker: null, text: source };
+    const speaker = match[1].trim();
+    const cue = (match[2] ?? '').trim();
+    const rest = source.slice(match[0].length).trimStart();
+    return {
+        speaker: speaker || null,
+        text: cue ? (rest ? `[${cue}] ${rest}` : `[${cue}]`) : rest,
+    };
+}
 
 function splitDirective(text) {
     const head = [];
@@ -85,11 +116,32 @@ function splitDirective(text) {
     return { directive: [...head, ...tail].join(' '), remaining: rest.trim() };
 }
 
+function splitLeadingDirectives(text) {
+    const head = [];
+    let rest = text;
+    for (;;) {
+        const trimmed = rest.replace(/^\s+/, '');
+        const match = DIRECTIVE_BLOCK.exec(trimmed);
+        if (!match || match.index !== 0) break;
+        head.push(match[0]);
+        rest = trimmed.slice(match[0].length);
+    }
+    return { directive: head.join(' '), remaining: rest.trim() };
+}
+
 export function parseCast(text, settings = {}) {
     const capture = settings.capture ?? DEFAULT_CAPTURE;
     const mode = settings.mode ?? 'all';
-    const clean = removeUnspoken(text, { extraTags: ['infobox', 'status', 'stats'] });
+    const clean = removeUnspoken(text, { extraTags: SYSTEM_BLOCK_TAGS });
     const segments = [];
+    const pushSegment = segment => {
+        const rawSource = segment.rawText ?? segment.text;
+        segments.push({
+            ...segment,
+            domText: toDomText(rawSource),
+            plainText: toPlainText(segment.text),
+        });
+    };
     let translating = false;
     let pendingSpeaker = null;
     for (const line of scriptLines(clean)) {
@@ -110,33 +162,124 @@ export function parseCast(text, settings = {}) {
         const quotes = quoteRanges(body);
         if (quotes.length) {
             let offset = 0;
-            for (const quote of quotes) {
+            for (let qi = 0; qi < quotes.length; qi++) {
+                const quote = quotes[qi];
                 const before = body.slice(offset, quote.start - 1).trim();
                 const { directive, remaining } = splitDirective(before);
-                if (remaining && mode === 'all') segments.push({ speaker: null, narration: true, text: remaining, clickable: false });
-                if (capture[quote.kind]) {
-                    const dialogue = { speaker, narration: false, text: quote.text, clickable: true };
-                    if (directive) dialogue.directive = directive;
-                    segments.push(dialogue);
+                if (remaining && mode === 'all') pushSegment({ speaker: null, narration: true, text: remaining, clickable: false });
+                let trailingDirective = '';
+                let nextOffset = quote.end + 1;
+                const nextQuote = quotes[qi + 1];
+                const gap = body.slice(nextOffset, nextQuote ? nextQuote.start - 1 : body.length);
+                const leadingAfter = splitLeadingDirectives(gap);
+                if (leadingAfter.directive && (!nextQuote || leadingAfter.remaining)) {
+                    trailingDirective = leadingAfter.directive;
+                    const consumedLength = gap.length - leadingAfter.remaining.length;
+                    nextOffset += consumedLength;
                 }
-                offset = quote.end + 1;
+                if (capture[quote.kind]) {
+                    const fromDirective = extractInlineSpeaker(directive);
+                    const fromQuote = extractInlineSpeaker(quote.text);
+                    const resolvedSpeaker = fromQuote.speaker ?? fromDirective.speaker ?? speaker;
+                    const cleanDirective = fromDirective.speaker ? fromDirective.text : directive;
+                    const cleanQuoteText = fromQuote.speaker ? fromQuote.text : quote.text;
+                    if (cleanQuoteText.trim()) {
+                        const dialogue = {
+                            speaker: resolvedSpeaker,
+                            narration: false,
+                            text: cleanQuoteText,
+                            rawText: quote.text,
+                            clickable: true,
+                        };
+                        if (cleanDirective) dialogue.directive = cleanDirective;
+                        if (trailingDirective) dialogue.trailingDirective = trailingDirective;
+                        pushSegment(dialogue);
+                    }
+                }
+                offset = nextOffset;
             }
             const after = body.slice(offset).trim();
-            if (after && mode === 'all') segments.push({ speaker: null, narration: true, text: after, clickable: false });
+            if (after && mode === 'all') pushSegment({ speaker: null, narration: true, text: after, clickable: false });
         } else if (!Object.values(QUOTES).flat().some(mark => body.includes(mark)) &&
             (mode === 'all' || (mode === 'labels' && !narration))) {
             // Explicit narration/label playback may include unquoted text, but
             // only selected quote interiors ever receive dialogue click targets.
-            segments.push({ speaker, narration, text: body, clickable: false });
+            pushSegment({ speaker, narration, text: body, clickable: false });
         }
     }
     return segments;
 }
 
+export function voiceGroups(catalog = []) {
+    const map = new Map();
+    for (const item of catalog ?? []) {
+        const groupName = typeof item?.group === 'string' ? item.group.trim() : '';
+        if (!groupName) continue;
+        const key = nameKey(groupName);
+        if (!key) continue;
+        if (!map.has(key)) map.set(key, { key, group: groupName, items: [] });
+        map.get(key).items.push(item);
+    }
+    const groups = [];
+    for (const entry of map.values()) {
+        if (entry.items.length < 2) continue;
+        const primary = entry.items[0];
+        const genericKeys = new Set([
+            entry.key,
+            nameKey(primary.label),
+            ...(primary.aliases ?? []).map(nameKey).filter(Boolean),
+        ]);
+        groups.push({
+            key: entry.key,
+            group: entry.group,
+            genericKeys,
+            variants: entry.items.map((item, idx) => ({
+                id: item.id,
+                label: item.label,
+                variant: (typeof item.variant === 'string' && item.variant.trim()) ? item.variant.trim() : item.label,
+                themeKeywords: Array.isArray(item.theme_keywords)
+                    ? item.theme_keywords.filter(k => typeof k === 'string' && k.trim()).map(k => k.trim())
+                    : [],
+                isPrimary: idx === 0,
+            })),
+        });
+    }
+    return groups;
+}
+
+export function resolveGroupVariant(groupObj, settings = {}) {
+    const validIds = new Set(groupObj.variants.map(v => v.id));
+    for (const [name, value] of Object.entries(settings.bindings ?? {})) {
+        if (!groupObj.genericKeys.has(nameKey(name))) continue;
+        if (value === '__muted__') return { voice: null, reason: '已静音', scope: 'chat' };
+        if (validIds.has(value)) return { voice: value, reason: '当前聊天绑定', scope: 'chat' };
+    }
+    if (settings.voiceMap) {
+        for (const [name, value] of Object.entries(settings.voiceMap)) {
+            if (!groupObj.genericKeys.has(nameKey(name))) continue;
+            if (value === 'disabled') return { voice: null, reason: '酒馆静音', scope: 'host' };
+            if (validIds.has(value)) return { voice: value, reason: '酒馆角色绑定', scope: 'host' };
+        }
+    }
+    const contextText = typeof settings.contextText === 'string' ? settings.contextText.toLowerCase() : '';
+    if (contextText) {
+        const autoMatched = groupObj.variants.find(v =>
+            v.themeKeywords.some(kw => contextText.includes(kw.toLowerCase())));
+        if (autoMatched) return { voice: autoMatched.id, reason: '卡面皮肤匹配', scope: 'context' };
+    }
+    const pinned = settings.variantDefaults?.[groupObj.key];
+    if (validIds.has(pinned)) return { voice: pinned, reason: '默认皮肤预设', scope: 'default' };
+    return { voice: groupObj.variants[0].id, reason: '预设别名', scope: 'base' };
+}
+
 export function resolveCastVoice(segment, settings, catalog, hostVoice = '') {
-    const key = nameKey(segment.speaker);
+    const explicitKey = nameKey(segment.speaker);
+    const contextName = !explicitKey && !segment.narration
+        ? (settings.characterName ?? (typeof globalThis.SillyTavern !== 'undefined' ? globalThis.SillyTavern?.getContext?.()?.name2 : ''))
+        : '';
+    const key = explicitKey || nameKey(contextName);
     const available = id => catalog.some(item => item.id === id);
-    const binding = Object.entries(settings.bindings ?? {}).find(([name]) => nameKey(name) === key)?.[1];
+    const binding = key && Object.entries(settings.bindings ?? {}).find(([name]) => nameKey(name) === key)?.[1];
     if (binding === '__muted__') return { voice: null, reason: '已静音' };
     if (available(binding)) return { voice: binding, reason: '当前聊天绑定' };
     if (key && settings.voiceMap) {
@@ -144,8 +287,18 @@ export function resolveCastVoice(segment, settings, catalog, hostVoice = '') {
         if (hostBinding === 'disabled') return { voice: null, reason: '酒馆静音' };
         if (available(hostBinding)) return { voice: hostBinding, reason: '酒馆角色绑定' };
     }
-    const match = key && catalog.find(item => (item.aliases ?? []).some(alias => nameKey(alias) === key));
-    if (match) return { voice: match.id, reason: '预设别名' };
+    if (key) {
+        const groups = voiceGroups(catalog);
+        const matchedGroup = groups.find(g => g.genericKeys.has(key));
+        if (matchedGroup) {
+            const resolved = resolveGroupVariant(matchedGroup, settings);
+            const reason = resolved.scope === 'base' && !explicitKey ? '当前角色匹配' : resolved.reason;
+            return { voice: resolved.voice, reason };
+        }
+    }
+    const match = key && catalog.find(item =>
+        (item.aliases ?? []).some(alias => nameKey(alias) === key) || nameKey(item.label) === key);
+    if (match) return { voice: match.id, reason: explicitKey ? '预设别名' : '当前角色匹配' };
     if (segment.narration && available(settings.narrator)) return { voice: settings.narrator, reason: '旁白音色' };
     if (!segment.speaker && !segment.narration && available(hostVoice)) return { voice: hostVoice, reason: '消息音色' };
     return { voice: available(settings.defaultVoice) ? settings.defaultVoice : catalog[0]?.id ?? null, reason: '默认音色' };
