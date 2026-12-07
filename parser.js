@@ -79,19 +79,23 @@ export function quoteRanges(text, capture = DEFAULT_CAPTURE) {
 // It belongs to the following line and is sent with it, never read as narration.
 const DIRECTIVE_BLOCK = /\[[^\[\]\n]{1,80}\](?!\()/;
 const DIRECTIVE_TAIL = /\[[^\[\]\n]{1,80}\](?!\()$/;
-const INLINE_SPEAKER_EXPLICIT = /^\s*\[\s*(?:(?:speaker|sp)\s*[:：]\s*|@\s*)([\p{L}\p{N}][\p{L}\p{N} .’'_-]{0,39}?)\s*(?:[|｜]\s*([^\[\]\n]*?))?\s*\]\s*/iu;
-const INLINE_SPEAKER_PIPE = /^\s*\[\s*([\p{L}\p{N}][\p{L}\p{N} .’'_-]{0,39}?)\s*[|｜]\s*([^\[\]\n]*?)\s*\]\s*/u;
+const INLINE_SPEAKER_ANY_RE = /\[\s*(?:(?:speaker|sp)\s*[:：]\s*|@\s*)([\p{L}\p{N}][\p{L}\p{N} .’'_-]{0,39}?)\s*(?:[|｜]\s*([^\[\]\n]*?))?\s*\]|\[\s*([\p{L}\p{N}][\p{L}\p{N} .’'_-]{0,39}?)\s*[|｜]\s*([^\[\]\n]*?)\s*\]/giu;
 
 export function extractInlineSpeaker(text) {
     const source = String(text ?? '');
-    const match = INLINE_SPEAKER_EXPLICIT.exec(source) ?? INLINE_SPEAKER_PIPE.exec(source);
-    if (!match) return { speaker: null, text: source };
-    const speaker = match[1].trim();
-    const cue = (match[2] ?? '').trim();
-    const rest = source.slice(match[0].length).trimStart();
+    let foundSpeaker = null;
+    INLINE_SPEAKER_ANY_RE.lastIndex = 0;
+    const cleaned = source.replace(INLINE_SPEAKER_ANY_RE, (_full, expName, expCue, pipeName, pipeCue) => {
+        const spk = (expName ?? pipeName ?? '').trim();
+        const cue = (expCue ?? pipeCue ?? '').trim();
+        if (spk && !foundSpeaker) foundSpeaker = spk;
+        return cue ? `[${cue}]` : '';
+    });
+    if (!foundSpeaker) return { speaker: null, text: source };
+    const normalized = cleaned.replace(/[ \t]{2,}/g, ' ').trim();
     return {
-        speaker: speaker || null,
-        text: cue ? (rest ? `[${cue}] ${rest}` : `[${cue}]`) : rest,
+        speaker: foundSpeaker,
+        text: normalized,
     };
 }
 
@@ -200,11 +204,16 @@ export function parseCast(text, settings = {}) {
             }
             const after = body.slice(offset).trim();
             if (after && mode === 'all') pushSegment({ speaker: null, narration: true, text: after, clickable: false });
-        } else if (!Object.values(QUOTES).flat().some(mark => body.includes(mark)) &&
-            (mode === 'all' || (mode === 'labels' && !narration))) {
-            // Explicit narration/label playback may include unquoted text, but
-            // only selected quote interiors ever receive dialogue click targets.
-            pushSegment({ speaker, narration, text: body, clickable: false });
+        } else if (!Object.values(QUOTES).flat().some(mark => body.includes(mark))) {
+            const fromBody = extractInlineSpeaker(body);
+            const resolvedSpeaker = fromBody.speaker ?? speaker;
+            const resolvedNarration = resolvedSpeaker === null || ['旁白', 'narrator'].includes(nameKey(resolvedSpeaker));
+            const cleanBody = fromBody.speaker ? fromBody.text : body;
+            if (cleanBody.trim() && (mode === 'all' || (mode === 'labels' && !resolvedNarration))) {
+                // Explicit narration/label playback may include unquoted text, while
+                // only selected quote interiors ever receive dialogue click targets.
+                pushSegment({ speaker: resolvedSpeaker, narration: resolvedNarration, text: cleanBody, rawText: body, clickable: false });
+            }
         }
     }
     return segments;

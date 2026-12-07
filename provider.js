@@ -64,6 +64,7 @@ export class Drama3TtsProvider {
             mode: stored.mode ?? (stored.narration === false ? 'labels' : 'all'),
             capture: { ...DEFAULT_CAPTURE, ...stored.capture },
             playback: stored.playback ?? 'segments', cues: stored.cues !== false,
+            autoStreamPlay: stored.autoStreamPlay === true,
             autoSubmit: stored.autoSubmit === true,
             submitScope: stored.submitScope === 'full' ? 'full' : 'dialogue',
             submitAutoplay: stored.submitAutoplay === true,

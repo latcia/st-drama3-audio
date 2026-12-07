@@ -102,7 +102,8 @@ export function mountPanel() {
       <section data-page="play">
         <div class="d3-page-heading"><h3>本轮配音</h3><p>播放整楼，或从下方挑一句单独听与换 Seed 重配。</p></div>
         <div class="d3-card">
-        <label>整轮播放方式<select id="d3_playback"><option value="segments">分段队列</option><option value="stream">整场流式</option></select></label>
+        <label>整轮播放方式<select id="d3_playback"><option value="segments">分段队列（逐句实时流式）</option><option value="stream">整场流式（单请求连读）</option></select></label>
+        <label class="d3-check"><input id="d3_autoStreamPlay" type="checkbox">正文生成后自动流式播放（秒出声）</label>
         <div class="d3-actions"><button id="d3_play">播放本楼</button><button id="d3_continue">分段续播 / 重播</button>
         <button id="d3_pause" disabled>暂停</button><button id="d3_stop" disabled>停止</button></div>
         </div>
@@ -300,11 +301,18 @@ export function mountPanel() {
         label.append(checkbox, pair.join('…'));
         $('quotes').append(label);
     }
-    for (const id of ['mode', 'playback', 'defaultVoice', 'narrator', 'cues', 'autoSubmit', 'submitScope', 'submitAutoplay']) {
+    for (const id of ['mode', 'playback', 'defaultVoice', 'narrator', 'cues', 'autoStreamPlay', 'autoSubmit', 'submitScope', 'submitAutoplay']) {
         $(id).onchange = () => {
             if (!provider) return;
             provider.settings[id] = $(id).type === 'checkbox' ? $(id).checked : value(id);
-            if (id === 'autoSubmit' || id.startsWith('submit')) provider.save();
+            if (id === 'autoStreamPlay' && provider.settings.autoStreamPlay && provider.settings.autoSubmit) {
+                provider.settings.autoSubmit = false;
+                $('autoSubmit').checked = false;
+            } else if (id === 'autoSubmit' && provider.settings.autoSubmit && provider.settings.autoStreamPlay) {
+                provider.settings.autoStreamPlay = false;
+                $('autoStreamPlay').checked = false;
+            }
+            if (id === 'autoStreamPlay' || id === 'autoSubmit' || id.startsWith('submit')) provider.save();
             else changed();
         };
     }
@@ -473,15 +481,20 @@ export function mountPanel() {
         }]);
         handlers.push([receivedEvent, (index, type) => {
             if (root.open) renderLines();
-            if (generationStopped || !provider?.settings.autoSubmit ||
-                !['normal', 'regenerate', 'swipe', 'continue', 'append', 'appendFinal'].includes(type)) return;
+            if (generationStopped || !['normal', 'regenerate', 'swipe', 'continue', 'append', 'appendFinal'].includes(type)) return;
             const message = SillyTavern.getContext().chat?.[index];
-            if (isReply(message)) {
+            if (!isReply(message)) return;
+            if (provider?.settings.autoStreamPlay) {
+                playMessage(Number(index)).catch(error => status(error?.message || '自动流式播放失败'));
+                return;
+            }
+            if (provider?.settings.autoSubmit) {
                 try { submissions.submit(provider, message, Number(index), true); }
                 catch (error) { status(error.message); }
             }
         }]);
     } else {
+        $('autoStreamPlay').disabled = true;
         $('autoSubmit').disabled = true;
         $('autoSubmit').parentElement.title = '当前酒馆没有提供回复生成完成事件';
     }
@@ -592,7 +605,7 @@ function sync() {
     const keys = provider.credentials();
     $('key').value = keys.key;
     $('admin').value = keys.admin;
-    for (const id of ['cues', 'autoSubmit', 'submitAutoplay']) $(id).checked = settings[id];
+    for (const id of ['cues', 'autoStreamPlay', 'autoSubmit', 'submitAutoplay']) $(id).checked = Boolean(settings[id]);
     $('sfxEnabled').checked = settings.sfx.enabled;
     $('sfxFallback').checked = settings.sfx.fallback;
     $('sfxGain').value = settings.sfx.gainDb;
@@ -972,13 +985,9 @@ async function playQueue(turns, mode, start = 0, options = {}) {
         }, 'stream', { detail: '整轮流式 · ' + turns.length + ' 段', ...playOptions });
     } else {
         await player.play(async function* (signal, setDetail) {
-            const triggerPrefetch = nextIdx => {
-                if (signal.aborted || nextIdx >= turns.length) return;
-                owner.prefetch([turns[nextIdx]], { signal }).catch(() => {});
-            };
             for (let index = start; index < turns.length; index++) {
                 if (signal.aborted) return;
-                if (turns.length > 1) setDetail('分段合成 ' + (index + 1) + ' / ' + turns.length);
+                if (turns.length > 1) setDetail('分段流式 ' + (index + 1) + ' / ' + turns.length);
                 const item = await owner.speechPlayable([turns[index]], {
                     signal,
                     reroll: reroll && turns.length === 1,
@@ -988,7 +997,6 @@ async function playQueue(turns, mode, start = 0, options = {}) {
                     response: item.response,
                     stream: item.stream,
                     complete: () => { nextIndex = index + 1; },
-                    onReceived: () => triggerPrefetch(index + 1),
                     onStreamComplete: item.cacheKey
                         ? wavBlob => owner.storeCachedAudio(item.cacheKey, wavBlob)
                         : null,
