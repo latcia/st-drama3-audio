@@ -1,7 +1,7 @@
 import { initVoiceMap, saveTtsProviderSettings } from '../../tts/index.js';
 import { AudioCacheStore } from './cache.js';
 import { clampSampling, DEFAULT_SAMPLING, rewriteCues, SAMPLING_PRESETS, sanitizeLabel, SILENCE_URL } from './lib.js';
-import { DEFAULT_CAPTURE, nameKey, parseCast, resolveCastVoice } from './parser.js';
+import { DEFAULT_CAPTURE, matchVoiceGroup, nameKey, parseCast, resolveCastVoice } from './parser.js';
 import { connectPanel, openPanel } from './panel.js';
 import { nativeText } from './readable.js';
 import { attachSfx, sfxSettings } from './sfx.js';
@@ -239,13 +239,26 @@ export class Drama3TtsProvider {
     }
 
     setChatVariant(groupObj, voiceId) {
-        const id = (typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.()?.chatId : null) ?? '__current__';
+        const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.() : null;
+        const id = ctx?.chatId ?? '__current__';
         const next = { ...(this.settings.bindings[id] ?? {}) };
         for (const existing of Object.keys(next)) {
-            if (groupObj.genericKeys.has(nameKey(existing))) delete next[existing];
+            if (matchVoiceGroup(existing, [groupObj])) delete next[existing];
         }
-        if (voiceId) next[groupObj.key] = voiceId;
+        if (voiceId) {
+            next[groupObj.key] = voiceId;
+            if (ctx?.name2 && matchVoiceGroup(ctx.name2, [groupObj])) {
+                next[nameKey(ctx.name2)] = voiceId;
+            }
+        }
         this.settings.bindings[id] = next;
+        if (voiceId && this.settings.voiceMap && typeof this.settings.voiceMap === 'object') {
+            for (const existing of Object.keys(this.settings.voiceMap)) {
+                if (this.settings.voiceMap[existing] !== 'disabled' && matchVoiceGroup(existing, [groupObj])) {
+                    this.settings.voiceMap[existing] = voiceId;
+                }
+            }
+        }
         this.save();
     }
 
@@ -256,14 +269,22 @@ export class Drama3TtsProvider {
         } else {
             this.settings.variantDefaults[groupObj.key] = voiceId;
         }
-        // Clear redundant per-chat override for this group so global default & card auto-match take effect cleanly
+        // Clear redundant per-chat & stale host voiceMap overrides for this group so global default & card auto-match take effect cleanly
         const id = (typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.()?.chatId : null) ?? '__current__';
         if (this.settings.bindings[id]) {
             const next = { ...this.settings.bindings[id] };
             for (const existing of Object.keys(next)) {
-                if (groupObj.genericKeys.has(nameKey(existing))) delete next[existing];
+                if (matchVoiceGroup(existing, [groupObj])) delete next[existing];
             }
             this.settings.bindings[id] = next;
+        }
+        if (this.settings.voiceMap && typeof this.settings.voiceMap === 'object') {
+            const targetId = voiceId || groupObj.variants[0]?.id;
+            for (const existing of Object.keys(this.settings.voiceMap)) {
+                if (this.settings.voiceMap[existing] !== 'disabled' && matchVoiceGroup(existing, [groupObj])) {
+                    this.settings.voiceMap[existing] = targetId;
+                }
+            }
         }
         this.save();
     }

@@ -468,6 +468,7 @@
 .d3-inline[data-d3-state=waiting] { text-decoration-style: dashed; }
 .d3-inline[data-d3-state=playing] { text-decoration-color: #a7e3cb; }
 
+.d3-console [hidden] { display: none !important; }
 .d3-skin-groups {
     display: flex;
     flex-direction: column;

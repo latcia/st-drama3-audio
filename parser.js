@@ -219,6 +219,10 @@ export function parseCast(text, settings = {}) {
     return segments;
 }
 
+function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function voiceGroups(catalog = []) {
     const map = new Map();
     for (const item of catalog ?? []) {
@@ -235,13 +239,27 @@ export function voiceGroups(catalog = []) {
         const primary = entry.items[0];
         const genericKeys = new Set([
             entry.key,
+            nameKey(primary.id),
             nameKey(primary.label),
             ...(primary.aliases ?? []).map(nameKey).filter(Boolean),
         ]);
+        const variantKeyMap = new Map();
+        for (let idx = 1; idx < entry.items.length; idx++) {
+            const item = entry.items[idx];
+            for (const raw of [item.id, item.label, ...(item.aliases ?? [])]) {
+                const k = nameKey(raw);
+                if (k && !genericKeys.has(k) && !variantKeyMap.has(k)) {
+                    variantKeyMap.set(k, item.id);
+                }
+            }
+        }
+        const allKeys = new Set([...genericKeys, ...variantKeyMap.keys()]);
         groups.push({
             key: entry.key,
             group: entry.group,
             genericKeys,
+            variantKeyMap,
+            allKeys,
             variants: entry.items.map((item, idx) => ({
                 id: item.id,
                 label: item.label,
@@ -256,19 +274,50 @@ export function voiceGroups(catalog = []) {
     return groups;
 }
 
-export function resolveGroupVariant(groupObj, settings = {}) {
+export function matchVoiceGroup(rawName, groups = []) {
+    const k = nameKey(rawName);
+    if (!k || !groups.length) return null;
+    for (const g of groups) {
+        if (g.genericKeys.has(k)) return { group: g, explicitVariantId: null };
+        if (g.variantKeyMap.has(k)) return { group: g, explicitVariantId: g.variantKeyMap.get(k) };
+    }
+    // Fuzzy match decorated card names like "九尾妖狐·阿狸", "阿狸（现代篇）", or "Ahri - Fox"
+    for (const g of groups) {
+        for (const gk of g.genericKeys) {
+            if (gk.length < 2) continue;
+            if (/^[a-z0-9_ -]+$/.test(gk)) {
+                if (gk.length >= 3 && new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(gk)}(?:$|[^a-z0-9])`).test(k)) {
+                    return { group: g, explicitVariantId: null };
+                }
+            } else if (k.includes(gk)) {
+                return { group: g, explicitVariantId: null };
+            }
+        }
+    }
+    return null;
+}
+
+export function resolveGroupVariant(groupObj, settings = {}, explicitVariantId = null) {
     const validIds = new Set(groupObj.variants.map(v => v.id));
+    const belongsToGroup = rawName => {
+        const nk = nameKey(rawName);
+        if (!nk) return false;
+        if (groupObj.allKeys ? groupObj.allKeys.has(nk) : groupObj.genericKeys.has(nk)) return true;
+        return Boolean(matchVoiceGroup(nk, [groupObj]));
+    };
     for (const [name, value] of Object.entries(settings.bindings ?? {})) {
-        if (!groupObj.genericKeys.has(nameKey(name))) continue;
+        if (!belongsToGroup(name)) continue;
         if (value === '__muted__') return { voice: null, reason: '已静音', scope: 'chat' };
         if (validIds.has(value)) return { voice: value, reason: '当前聊天绑定', scope: 'chat' };
     }
     if (settings.voiceMap) {
         for (const [name, value] of Object.entries(settings.voiceMap)) {
-            if (!groupObj.genericKeys.has(nameKey(name))) continue;
+            if (!belongsToGroup(name)) continue;
             if (value === 'disabled') return { voice: null, reason: '酒馆静音', scope: 'host' };
-            if (validIds.has(value)) return { voice: value, reason: '酒馆角色绑定', scope: 'host' };
         }
+    }
+    if (explicitVariantId && validIds.has(explicitVariantId)) {
+        return { voice: explicitVariantId, reason: '预设别名', scope: 'explicit' };
     }
     const contextText = typeof settings.contextText === 'string' ? settings.contextText.toLowerCase() : '';
     if (contextText) {
@@ -278,6 +327,17 @@ export function resolveGroupVariant(groupObj, settings = {}) {
     }
     const pinned = settings.variantDefaults?.[groupObj.key];
     if (validIds.has(pinned)) return { voice: pinned, reason: '默认皮肤预设', scope: 'default' };
+    // Ignore SillyTavern initVoiceMap's automatic primary assignment (variants[0].id),
+    // while still honoring a deliberate non-primary host voiceMap choice when nothing else was set.
+    if (settings.voiceMap) {
+        const primaryId = groupObj.variants[0]?.id;
+        for (const [name, value] of Object.entries(settings.voiceMap)) {
+            if (!belongsToGroup(name)) continue;
+            if (validIds.has(value) && value !== primaryId) {
+                return { voice: value, reason: '酒馆角色绑定', scope: 'host' };
+            }
+        }
+    }
     return { voice: groupObj.variants[0].id, reason: '预设别名', scope: 'base' };
 }
 
@@ -288,27 +348,48 @@ export function resolveCastVoice(segment, settings, catalog, hostVoice = '') {
         : '';
     const key = explicitKey || nameKey(contextName);
     const available = id => catalog.some(item => item.id === id);
+    const groups = voiceGroups(catalog);
     const binding = key && Object.entries(settings.bindings ?? {}).find(([name]) => nameKey(name) === key)?.[1];
     if (binding === '__muted__') return { voice: null, reason: '已静音' };
     if (available(binding)) return { voice: binding, reason: '当前聊天绑定' };
     if (key && settings.voiceMap) {
         const hostBinding = Object.entries(settings.voiceMap).find(([name]) => nameKey(name) === key)?.[1];
         if (hostBinding === 'disabled') return { voice: null, reason: '酒馆静音' };
-        if (available(hostBinding)) return { voice: hostBinding, reason: '酒馆角色绑定' };
     }
-    if (key) {
-        const groups = voiceGroups(catalog);
-        const matchedGroup = groups.find(g => g.genericKeys.has(key));
-        if (matchedGroup) {
-            const resolved = resolveGroupVariant(matchedGroup, settings);
-            const reason = resolved.scope === 'base' && !explicitKey ? '当前角色匹配' : resolved.reason;
+    if (key && groups.length) {
+        const hit = matchVoiceGroup(key, groups);
+        if (hit) {
+            const resolved = resolveGroupVariant(hit.group, settings, hit.explicitVariantId);
+            const reason = (resolved.scope === 'base' || resolved.scope === 'explicit') && !explicitKey
+                ? '当前角色匹配' : resolved.reason;
             return { voice: resolved.voice, reason };
         }
+    }
+    if (key && settings.voiceMap) {
+        const hostBinding = Object.entries(settings.voiceMap).find(([name]) => nameKey(name) === key)?.[1];
+        if (available(hostBinding)) return { voice: hostBinding, reason: '酒馆角色绑定' };
     }
     const match = key && catalog.find(item =>
         (item.aliases ?? []).some(alias => nameKey(alias) === key) || nameKey(item.label) === key);
     if (match) return { voice: match.id, reason: explicitKey ? '预设别名' : '当前角色匹配' };
     if (segment.narration && available(settings.narrator)) return { voice: settings.narrator, reason: '旁白音色' };
-    if (!segment.speaker && !segment.narration && available(hostVoice)) return { voice: hostVoice, reason: '消息音色' };
-    return { voice: available(settings.defaultVoice) ? settings.defaultVoice : catalog[0]?.id ?? null, reason: '默认音色' };
+    if (!segment.speaker && !segment.narration && available(hostVoice)) {
+        const hostGroup = groups.find(g => g.variants.some(v => v.id === hostVoice));
+        if (hostGroup) {
+            const resolved = resolveGroupVariant(hostGroup, settings);
+            return { voice: resolved.voice, reason: resolved.scope === 'base' ? '消息音色' : resolved.reason };
+        }
+        return { voice: hostVoice, reason: '消息音色' };
+    }
+    const fallbackId = available(settings.defaultVoice) ? settings.defaultVoice : catalog[0]?.id ?? null;
+    if (fallbackId && groups.length) {
+        const fallbackGroup = groups.find(g => g.variants.some(v => v.id === fallbackId));
+        if (fallbackGroup) {
+            const resolved = resolveGroupVariant(fallbackGroup, settings);
+            if (resolved.scope === 'chat' || (resolved.scope === 'default' && fallbackId === fallbackGroup.variants[0]?.id)) {
+                return { voice: resolved.voice, reason: resolved.reason };
+            }
+        }
+    }
+    return { voice: fallbackId, reason: '默认音色' };
 }

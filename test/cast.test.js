@@ -827,6 +827,25 @@ test('multi-skin voice groups resolve per-chat lock, card context auto-match, gl
     assert.equal(resolveCastVoice(genericSeg, chatLocked, skinCatalog).voice, 'ahri');
     assert.equal(resolveCastVoice(aliasSeg, chatLocked, skinCatalog).voice, 'ahri');
 
-    // 5. Explicit skin alias still targets that exact skin directly
+    // 5. Explicit skin alias still targets that exact skin directly unless per-chat capsule lock overrides it
     assert.equal(resolveCastVoice(explicitSkinSeg, pinnedSettings, skinCatalog).voice, 'ahri_star_guardian');
+    assert.equal(resolveCastVoice(explicitSkinSeg, chatLocked, skinCatalog).voice, 'ahri');
+
+    // 6. SillyTavern initVoiceMap auto-populated primary entry ("阿狸": "ahri") MUST NOT clobber global pin or card context
+    const stHostPopulated = {
+        voiceMap: { '阿狸': 'ahri' },
+        variantDefaults: { '阿狸': 'ahri_star_guardian' },
+    };
+    assert.equal(resolveCastVoice(genericSeg, stHostPopulated, skinCatalog).voice, 'ahri_star_guardian');
+
+    // 7. Decorated card names ("九尾妖狐·阿狸（现代篇）") and anonymous defaultVoice fallback follow capsule switches
+    const [anonSeg] = parseCast('「过来坐下吧。」', { mode: 'quotes', capture: { jp: true } });
+    assert.equal(
+        resolveCastVoice(anonSeg, { characterName: '九尾妖狐·阿狸（现代篇）', bindings: { '阿狸': 'ahri_spirit_blossom' } }, skinCatalog).voice,
+        'ahri_spirit_blossom',
+    );
+    assert.equal(
+        resolveCastVoice(anonSeg, { characterName: '深夜剧场', defaultVoice: 'ahri', bindings: { '阿狸': 'ahri_star_guardian' } }, skinCatalog).voice,
+        'ahri_star_guardian',
+    );
 });

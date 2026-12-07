@@ -1,6 +1,6 @@
 import { CastPlayer } from './player.js';
 import { clampSampling, DEFAULT_SAMPLING, SAMPLING_PRESETS } from './lib.js';
-import { QUOTES, nameKey, resolveGroupVariant, voiceGroups } from './parser.js';
+import { QUOTES, matchVoiceGroup, nameKey, resolveGroupVariant, voiceGroups } from './parser.js';
 import { SubmissionQueue } from './submission.js';
 import { movableDock } from './dock.js';
 import { messageText } from './readable.js';
@@ -664,22 +664,25 @@ function buildSkinGroupRow(group, settings, compact = false) {
     const pills = document.createElement('div');
     pills.className = 'd3-skin-pills';
     for (const variant of group.variants) {
-        const pill = button(variant.variant, () => {
+        const pill = button(variant.variant, event => {
+            player?.stop();
             provider.setChatVariant(group, variant.id);
             syncBindingsField();
             renderLines();
             document.dispatchEvent(new Event('d3-cast-capture'));
             status(`本局「${group.group}」已切换为：${variant.variant}`);
+            if (event?.altKey) previewVoice(variant.id).catch(() => {});
         });
         pill.className = 'd3-skin-pill';
         pill.setAttribute('aria-pressed', String(resolved.voice === variant.id));
-        if (defaultId === variant.id) pill.title = '当前全局默认声线';
+        pill.title = (defaultId === variant.id ? '当前全局默认声线 · ' : '') + '点击切换本局声线 · Alt+点击试听';
         pills.append(pill);
     }
 
     const pinLabel = isPinnedActive ? `📌 默认: ${activeVariant.variant}` : '📌 设为默认';
     const pinBtn = button(pinLabel, () => {
         if (!activeVariant) return;
+        player?.stop();
         provider.setVariantDefault(group, activeVariant.id);
         syncBindingsField();
         renderLines();
@@ -714,18 +717,20 @@ function renderSkinSwitchers(segments = []) {
     }
 
     const settings = provider.bindingSettings();
-    const activeKeys = new Set();
+    const activeNames = [];
     const activeVoiceIds = new Set();
+    if (settings.defaultVoice) activeVoiceIds.add(settings.defaultVoice);
     for (const seg of segments) {
-        if (seg.speaker) activeKeys.add(nameKey(seg.speaker));
+        if (seg.speaker) activeNames.push(seg.speaker);
         if (seg.voice) activeVoiceIds.add(seg.voice);
     }
     const ctxName = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.()?.name2 : '';
-    if (ctxName) activeKeys.add(nameKey(ctxName));
+    if (ctxName) activeNames.push(ctxName);
 
     const isGroupActive = g =>
-        [...g.genericKeys].some(k => activeKeys.has(k)) ||
-        g.variants.some(v => activeVoiceIds.has(v.id));
+        activeNames.some(n => matchVoiceGroup(n, [g])?.group === g) ||
+        g.variants.some(v => activeVoiceIds.has(v.id)) ||
+        resolveGroupVariant(g, settings).scope === 'chat';
 
     const sortedGroups = [...groups].sort((a, b) => Number(isGroupActive(b)) - Number(isGroupActive(a)));
 
