@@ -51,6 +51,7 @@ export class CastPlayer {
         const job = this.job;
         if (!job) return;
         this.job = null;
+        clearInterval(job.cueTimer);
         job.controller.abort();
         for (const source of job.sources) { try { source.stop(); } catch {} }
         job.context.close().catch(() => {});
@@ -78,9 +79,18 @@ export class CastPlayer {
         try { context = new AudioContext(); }
         catch (error) { this.onState('error', error.message || '无法启动音频'); return; }
         const job = { context, controller: new AbortController(), sources: new Set(), next: 0,
-            last: Promise.resolve(), phase: 'waiting', trigger };
+            last: Promise.resolve(), phase: 'waiting', trigger, cues: [], cueTimer: null };
         this.job = job;
         const signal = job.controller.signal;
+        // Start cues follow the audio clock, so a paused context also pauses them.
+        const runCues = () => {
+            if (signal.aborted || !job.cues.length) return;
+            const now = context.currentTime;
+            const due = job.cues.filter(cue => now >= cue.at);
+            if (!due.length) return;
+            job.cues = job.cues.filter(cue => now < cue.at);
+            for (const cue of due) { try { cue.run(); } catch { /* A cue never breaks playback. */ } }
+        };
         job.update = (phase, text) => {
             if (this.job !== job || signal.aborted) return;
             const message = text ?? { waiting, playing: '播放中', paused: '已暂停' }[phase];
@@ -91,13 +101,17 @@ export class CastPlayer {
             this.onState(phase, message, detail, trigger);
         };
         job.update('waiting');
-        const enqueue = (buffer, onComplete) => {
+        const enqueue = (buffer, onComplete, onStart) => {
             if (signal.aborted) return;
             const source = context.createBufferSource();
             source.buffer = buffer;
             source.connect(context.destination);
             const start = Math.max(job.next, context.currentTime + (job.next ? .035 : .1));
             job.next = start + buffer.duration;
+            if (onStart) {
+                job.cues.push({ at: start, run: onStart });
+                job.cueTimer ??= setInterval(runCues, 60);
+            }
             job.sources.add(source);
             const donePromise = new Promise(resolve => {
                 const abort = () => resolve();
@@ -126,8 +140,14 @@ export class CastPlayer {
                 if (signal.aborted) break;
                 const response = item.response ?? item;
                 const useStream = typeof item.stream === 'boolean' ? item.stream : mode === 'stream';
+                let firstChunk = true;
+                const itemEnqueue = (buffer, onComplete) => {
+                    const onStart = firstChunk ? item.onStart : undefined;
+                    firstChunk = false;
+                    return enqueue(buffer, onComplete, onStart);
+                };
                 if (useStream) {
-                    const lastSegmentPromise = await this.stream(response, context, enqueue, signal, {
+                    const lastSegmentPromise = await this.stream(response, context, itemEnqueue, signal, {
                         onStreamComplete: item.onStreamComplete,
                     });
                     if (!signal.aborted) {
@@ -142,7 +162,7 @@ export class CastPlayer {
                     const data = await response.arrayBuffer();
                     if (signal.aborted) break;
                     item.onReceived?.();
-                    enqueue(await context.decodeAudioData(data), item.complete);
+                    enqueue(await context.decodeAudioData(data), item.complete, item.onStart);
                 }
                 if (job.next > context.currentTime + 10) await job.last;
             }
@@ -152,6 +172,7 @@ export class CastPlayer {
         } catch (error) {
             job.update('error', error.message || '播放失败');
         } finally {
+            clearInterval(job.cueTimer);
             if (this.job === job) {
                 this.job = null;
                 job.controller.abort();

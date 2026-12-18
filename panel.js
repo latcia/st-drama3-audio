@@ -1,9 +1,10 @@
 import { CastPlayer } from './player.js';
 import { clampSampling, DEFAULT_SAMPLING, SAMPLING_PRESETS } from './lib.js';
-import { QUOTES, matchVoiceGroup, nameKey, resolveGroupVariant, voiceGroups } from './parser.js';
+import { QUOTES, describeSkinGroup, matchVoiceGroup, nameKey, resolveGroupVariant, voiceGroups } from './parser.js';
 import { SubmissionQueue } from './submission.js';
 import { movableDock } from './dock.js';
 import { messageText } from './readable.js';
+import { applyTheme, currentTheme, cycleTheme, highlightEnabled, initAppearance, setHighlight, themeLabel } from './theme.js';
 
 let provider = null;
 let root;
@@ -13,6 +14,8 @@ let queue = [];
 let nextIndex = 0;
 let selectedIndex = null;
 let playingMesid = null;
+let queueMesid = null;
+const reading = { mesid: null, part: null };
 let savedReference;
 let voiceLoad = 0;
 let editorDirty = false;
@@ -44,6 +47,34 @@ function setPlayingMessage(mesid) {
     document.dispatchEvent(new Event('d3-playback-message'));
 }
 
+function clearReading() {
+    reading.mesid = null;
+    reading.part = null;
+    for (const element of document.querySelectorAll('[data-d3-reading], [data-d3-read]')) {
+        delete element.dataset.d3Reading;
+        delete element.dataset.d3Read;
+    }
+}
+
+/** Light up the chat text and list row of the turn that just started playing. */
+function markReading(mesid, turn) {
+    if (!Number.isInteger(turn?.partIndex)) return;
+    reading.mesid = Number(mesid);
+    reading.part = turn.partIndex;
+    for (const element of document.querySelectorAll(`.mes[mesid="${reading.mesid}"] [data-d3-part]`)) {
+        const part = Number(element.dataset.d3Part);
+        if (part === reading.part) element.dataset.d3Reading = '';
+        else delete element.dataset.d3Reading;
+        if (part < reading.part) element.dataset.d3Read = 'done';
+        else delete element.dataset.d3Read;
+    }
+    if (currentTargetIndex() !== reading.mesid) return;
+    for (const row of root?.querySelectorAll('#d3_lines > div') ?? []) {
+        if (Number(row.dataset.d3Part) === reading.part) row.dataset.d3Reading = '';
+        else delete row.dataset.d3Reading;
+    }
+}
+
 export function connectPanel(next) {
     if (provider !== next) {
         player?.stop();
@@ -69,6 +100,7 @@ export function connectPanel(next) {
 
 export function mountPanel() {
     if (root) return;
+    initAppearance();
     const dock = document.createElement('div');
     dock.className = 'd3-dock';
     dock.innerHTML = `
@@ -89,61 +121,66 @@ export function mountPanel() {
         <div class="d3-brand"><span class="d3-brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
           <div><small>DRAMA 3 CAST</small><h2 id="d3_title">多角色配音台</h2></div></div>
         <div class="d3-header-actions"><p id="d3_status" role="status" class="d3-status">等待操作</p>
-          <button type="button" id="d3_close" aria-label="关闭">×</button></div>
+          <button type="button" id="d3_theme" class="d3-icon-button" aria-label="切换外观">◐</button>
+          <button type="button" id="d3_close" class="d3-icon-button" aria-label="关闭">×</button></div>
       </header>
       <div class="d3-body">
       <nav aria-label="配音设置" class="d3-tabs">
-        <button data-tab="play"><span aria-hidden="true">01</span>播放</button>
-        <button data-tab="voices"><span aria-hidden="true">02</span>角色与音色</button>
-        <button data-tab="capture"><span aria-hidden="true">03</span>台词识别</button>
-        <button data-tab="connection"><span aria-hidden="true">04</span>连接测试</button>
+        <button data-tab="play">播放</button>
+        <button data-tab="voices">角色与音色</button>
+        <button data-tab="capture">台词识别</button>
+        <button data-tab="connection">连接与外观</button>
       </nav>
       <div class="d3-content">
       <section data-page="play">
-        <div class="d3-page-heading"><h3>本轮配音</h3><p>播放整楼，或从下方挑一句单独听与换 Seed 重配。</p></div>
-        <div class="d3-card">
-        <label>整轮播放方式<select id="d3_playback"><option value="segments">分段队列（逐句实时流式）</option><option value="stream">整场流式（单请求连读）</option></select></label>
-        <label class="d3-check"><input id="d3_autoStreamPlay" type="checkbox">正文生成后自动流式播放（秒出声）</label>
-        <div class="d3-actions"><button id="d3_play">播放本楼</button><button id="d3_continue">分段续播 / 重播</button>
-        <button id="d3_pause" disabled>暂停</button><button id="d3_stop" disabled>停止</button></div>
-        </div>
-        <div class="d3-section-heading"><h4>生成参数调优</h4><small>4097 = 不截断 top_k</small></div>
-        <div class="d3-card d3-tuning-card">
-          <div class="d3-presets">
-            <button type="button" data-preset="steady">稳健清晰 0.85 / 0.88</button>
-            <button type="button" data-preset="natural">自然灵动 0.95 / 0.90</button>
-            <button type="button" data-preset="expressive">高张力演出 1.00 / 0.90</button>
-          </div>
-          <div class="d3-grid">
-            <label>Temperature<input id="d3_temperature" type="number" min="0.1" max="2" step="0.02" value="0.95"></label>
-            <label>Top P<input id="d3_topP" type="number" min="0.05" max="1" step="0.01" value="0.90"></label>
-            <label>Top K<input id="d3_topK" type="number" min="0" max="32768" step="1" value="4097"></label>
-          </div>
-          <div class="d3-actions">
-            <button type="button" id="d3_clear_cache">清空音频缓存</button>
-          </div>
-        </div>
-        <div class="d3-section-heading"><h4>分段提交</h4><small><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd></small></div>
-        <div class="d3-card d3-submit-card">
-          <div class="d3-submit-options">
-            <label class="d3-check"><input id="d3_autoSubmit" type="checkbox">正文生成后自动提交</label>
-            <label class="d3-check"><input id="d3_submitAutoplay" type="checkbox">返回后自动播放</label>
-          </div>
-          <label>提交范围<select id="d3_submitScope"><option value="dialogue">仅台词（按已选引号）</option><option value="full">全文（旁白与台词）</option></select></label>
-          <div class="d3-actions"><button type="button" id="d3_submit" aria-keyshortcuts="Alt+Shift+D">提交当前楼层</button><button type="button" id="d3_submit_stop">停止提交</button></div>
-          <p class="d3-help">逐段生成，返回一段就可以听一段。每条结果旁支持换 Seed 重配。</p>
-          <div id="d3_results" class="d3-results"></div>
-        </div>
-        <div class="d3-section-heading"><h4>台词列表</h4><small>正文下划线支持 Alt+点击重配</small></div>
         <div class="d3-floor-nav">
-          <button type="button" id="d3_floor_prev">上一楼</button>
+          <button type="button" id="d3_floor_prev" aria-label="上一楼">‹</button>
           <span id="d3_floor_label" class="d3-floor-label">跟随最新楼</span>
-          <button type="button" id="d3_floor_next">下一楼</button>
-          <button type="button" id="d3_floor_latest">最新楼</button>
+          <button type="button" id="d3_floor_next" aria-label="下一楼">›</button>
+          <button type="button" id="d3_floor_latest">回到最新</button>
         </div>
         <p id="d3_source_status" class="d3-help" role="status"></p>
-        <div id="d3_play_skins" class="d3-skin-groups d3-play-skins" hidden></div>
+        <div id="d3_play_skins" class="d3-skin-groups" hidden></div>
+        <div class="d3-section-heading"><h4>台词</h4><small>点击试听 · ↻ 换 Seed 重配</small></div>
         <div id="d3_lines" class="d3-lines"></div>
+        <details class="d3-fold">
+          <summary>播放方式</summary>
+          <div class="d3-fold-body">
+            <label>整轮播放方式<select id="d3_playback"><option value="segments">分段队列（逐句实时流式）</option><option value="stream">整场流式（单请求连读）</option></select></label>
+            <label class="d3-check"><input id="d3_autoStreamPlay" type="checkbox">正文生成后自动流式播放（秒出声）</label>
+            <p class="d3-help">正文高亮只在分段队列模式下生效。</p>
+          </div>
+        </details>
+        <details class="d3-fold">
+          <summary>生成参数<small id="d3_sampling_summary"></small></summary>
+          <div class="d3-fold-body">
+            <div class="d3-presets">
+              <button type="button" data-preset="steady">稳健清晰</button>
+              <button type="button" data-preset="natural">自然灵动</button>
+              <button type="button" data-preset="expressive">高张力演出</button>
+            </div>
+            <div class="d3-grid d3-grid-3">
+              <label>Temperature<input id="d3_temperature" type="number" min="0.1" max="2" step="0.02" value="0.95"></label>
+              <label>Top P<input id="d3_topP" type="number" min="0.05" max="1" step="0.01" value="0.90"></label>
+              <label>Top K<input id="d3_topK" type="number" min="0" max="32768" step="1" value="4097"></label>
+            </div>
+            <p class="d3-help">Top K 填 4097 表示不截断。</p>
+            <div class="d3-actions"><button type="button" id="d3_clear_cache">清空音频缓存</button></div>
+          </div>
+        </details>
+        <details class="d3-fold" id="d3_submit_fold">
+          <summary>分段提交<small><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd></small></summary>
+          <div class="d3-fold-body">
+            <div class="d3-submit-options">
+              <label class="d3-check"><input id="d3_autoSubmit" type="checkbox">正文生成后自动提交</label>
+              <label class="d3-check"><input id="d3_submitAutoplay" type="checkbox">返回后自动播放</label>
+            </div>
+            <label>提交范围<select id="d3_submitScope"><option value="dialogue">仅台词（按已选引号）</option><option value="full">全文（旁白与台词）</option></select></label>
+            <div class="d3-actions"><button type="button" id="d3_submit" aria-keyshortcuts="Alt+Shift+D">提交当前楼层</button><button type="button" id="d3_submit_stop">停止提交</button></div>
+            <p class="d3-help">逐段生成，返回一段就可以听一段。每条结果旁支持换 Seed 重配。</p>
+            <div id="d3_results" class="d3-results"></div>
+          </div>
+        </details>
       </section>
       <section data-page="voices" hidden>
         <div class="d3-page-heading"><h3>角色与音色</h3><p>设置默认音色、聊天分配和音色预设。</p></div>
@@ -207,7 +244,7 @@ export function mountPanel() {
         </div>
       </section>
       <section data-page="connection" hidden>
-        <div class="d3-page-heading"><h3>连接测试</h3><p>配置合成服务，再试听一句验证播放。</p></div>
+        <div class="d3-page-heading"><h3>连接与外观</h3><p>配置合成服务，再试听一句验证播放。</p></div>
         <div class="d3-card">
         <label>API 基础地址<input id="d3_endpoint" type="url" placeholder="http://127.0.0.1:8036"></label>
         <div class="d3-grid"><label>合成密钥<input id="d3_key" type="password" autocomplete="off"></label>
@@ -216,8 +253,26 @@ export function mountPanel() {
         <div class="d3-actions"><button id="d3_connect">保存并测试连接</button><button id="d3_test">试听一句</button><button type="button" id="d3_clear_keys">清除此地址的密钥</button></div>
         <p id="d3_connection_status" role="status"></p>
         </div>
+        <div class="d3-section-heading"><h4>外观</h4><small>只保存在这台设备</small></div>
+        <div class="d3-card">
+          <div class="d3-theme-choices" role="group" aria-label="主题">
+            <button type="button" data-theme-choice="minimal">极简暗色</button>
+            <button type="button" data-theme-choice="studio">录音棚</button>
+            <button type="button" data-theme-choice="paper">纸本</button>
+          </div>
+          <label class="d3-check"><input id="d3_highlight" type="checkbox">播放时在正文高亮正在读的句子</label>
+        </div>
       </section>
-      </div></div>`;
+      </div></div>
+      <footer class="d3-transport">
+        <div class="d3-now"><strong id="d3_now_text">等待操作</strong><small id="d3_now_detail"></small></div>
+        <div class="d3-transport-actions">
+          <button type="button" id="d3_continue" title="从上次停下的那句继续分段播放">续播</button>
+          <button type="button" id="d3_pause" disabled>暂停</button>
+          <button type="button" id="d3_stop" disabled>停止</button>
+          <button type="button" id="d3_play" class="d3-primary">播放本楼</button>
+        </div>
+      </footer>`;
     document.body.append(dock, root);
     const cleanupDock = movableDock(dock, float, openPanel);
     let activeTrigger;
@@ -226,6 +281,8 @@ export function mountPanel() {
         status(text);
         root.dataset.phase = phase;
         dock.dataset.phase = phase;
+        $('now_text').textContent = phase === 'error' ? '配音失败' : text;
+        $('now_detail').textContent = phase === 'error' ? text : detail;
         floatStatus.querySelector('strong').textContent = phase === 'error' ? '配音失败' : text;
         floatStatus.querySelector('small').textContent = phase === 'error' ? text : detail;
         float.title = text;
@@ -242,7 +299,10 @@ export function mountPanel() {
             activeTrigger.removeAttribute('aria-busy');
         }
         activeTrigger = busy ? trigger : null;
-        if (!busy) setPlayingMessage(null);
+        if (!busy) {
+            setPlayingMessage(null);
+            clearReading();
+        }
         if (activeTrigger) {
             activeTrigger.dataset.d3State = phase;
             activeTrigger.setAttribute('aria-busy', String(phase === 'waiting'));
@@ -284,6 +344,24 @@ export function mountPanel() {
         provider.save();
     };
     $('close').onclick = () => root.close();
+    const syncAppearance = () => {
+        const theme = currentTheme();
+        for (const choice of root.querySelectorAll('[data-theme-choice]')) {
+            choice.setAttribute('aria-pressed', String(choice.dataset.themeChoice === theme));
+        }
+        $('theme').title = '外观：' + themeLabel(theme) + '（点击切换）';
+        $('highlight').checked = highlightEnabled();
+    };
+    $('theme').onclick = () => { cycleTheme(); syncAppearance(); status('外观：' + themeLabel(currentTheme())); };
+    for (const choice of root.querySelectorAll('[data-theme-choice]')) {
+        choice.onclick = () => { applyTheme(choice.dataset.themeChoice); syncAppearance(); };
+    }
+    $('highlight').onchange = () => setHighlight($('highlight').checked);
+    syncAppearance();
+    root.addEventListener('click', event => {
+        if (!event.target.closest?.('.d3-skin-menu, .d3-skin-actions')) closeSkinMenu();
+    });
+    root.addEventListener('close', closeSkinMenu);
     root.addEventListener('click', event => {
         if (event.target === root) {
             const box = root.getBoundingClientRect();
@@ -379,7 +457,7 @@ export function mountPanel() {
     $('submit_stop').onclick = () => submissions.stop();
     $('continue').onclick = safe(async () => {
         if (nextIndex >= queue.length) return status('暂无可续播的台词。');
-        return playQueue(queue, 'segments', nextIndex);
+        return playQueue(queue, 'segments', nextIndex, { mesid: queueMesid });
     });
     $('pause').onclick = () => player.togglePause();
     $('stop').onclick = () => player.stop();
@@ -591,6 +669,7 @@ function syncSamplingUi() {
     $('temperature').value = String(temp);
     $('topP').value = String(topP);
     if ($('topK')) $('topK').value = String(topK);
+    $('sampling_summary').textContent = `T ${temp} · P ${topP} · K ${topK}`;
     for (const presetBtn of root.querySelectorAll('[data-preset]')) {
         const preset = SAMPLING_PRESETS[presetBtn.dataset.preset];
         const active = preset && Math.abs(preset.temperature - temp) < 0.005 &&
@@ -627,82 +706,156 @@ function syncBindingsField() {
         .join('\n');
 }
 
-function buildSkinGroupRow(group, settings, compact = false) {
-    const resolved = resolveGroupVariant(group, settings);
-    const activeVariant = group.variants.find(v => v.id === resolved.voice) ?? group.variants[0];
-    const defaultId = settings.variantDefaults?.[group.key] ?? group.variants[0]?.id;
-    const isPinnedActive = defaultId === activeVariant?.id;
+function chooseSkin(group, variant) {
+    player?.stop();
+    provider.setChatVariant(group, variant.id);
+    skinChanged(`「${group.group}」已切换为：${variant.variant}`);
+}
 
-    const item = document.createElement('div');
-    item.className = 'd3-skin-item';
+function skinChanged(message) {
+    syncBindingsField();
+    renderLines();
+    document.dispatchEvent(new Event('d3-cast-capture'));
+    status(message);
+}
 
-    const head = document.createElement('div');
-    head.className = 'd3-skin-head';
-    const title = document.createElement('strong');
-    title.textContent = group.group;
-    const badge = document.createElement('span');
-    badge.className = 'd3-skin-badge';
-    badge.dataset.scope = resolved.scope;
-    const scopeLabel = resolved.scope === 'chat' ? '本局锁定'
-        : resolved.scope === 'context' ? '卡面自动'
-        : resolved.scope === 'default' ? '全局默认' : '原皮默认';
-    badge.textContent = `${scopeLabel} · ${activeVariant?.variant ?? '未匹配'}`;
-    head.append(title, badge);
+function skinMark(className, text, title) {
+    const mark = document.createElement('span');
+    mark.className = className;
+    mark.textContent = text;
+    if (title) mark.title = title;
+    mark.setAttribute('aria-hidden', 'true');
+    return mark;
+}
 
-    if (resolved.scope === 'chat') {
-        const resetBtn = button('↺ 跟随默认', () => {
-            provider.setChatVariant(group, null);
-            syncBindingsField();
-            renderLines();
-            document.dispatchEvent(new Event('d3-cast-capture'));
-            status(`已恢复「${group.group}」跟随全局默认/卡面匹配`);
-        });
-        resetBtn.className = 'd3-skin-reset';
-        head.append(resetBtn);
-    }
+function buildSkinRow(group, settings, segments) {
+    const view = describeSkinGroup(group, settings, segments);
+    const row = document.createElement('div');
+    row.className = 'd3-skin';
+    row.dataset.scope = view.scope;
 
-    const pills = document.createElement('div');
-    pills.className = 'd3-skin-pills';
+    const name = document.createElement('span');
+    name.className = 'd3-skin-name';
+    name.textContent = group.group;
+
+    const options = document.createElement('div');
+    options.className = 'd3-skin-options';
+    options.setAttribute('role', 'group');
+    options.setAttribute('aria-label', group.group + ' 的皮肤声线');
     for (const variant of group.variants) {
-        const pill = button(variant.variant, event => {
+        const option = button('', () => chooseSkin(group, variant));
+        option.className = 'd3-skin-option';
+        option.setAttribute('aria-pressed', String(view.voice === variant.id));
+        option.append(variant.variant);
+        const notes = [];
+        if (variant.id === view.defaultId) {
+            option.append(skinMark('d3-skin-star', '★'));
+            notes.push('默认皮肤');
+        }
+        if (view.auto?.id === variant.id) {
+            option.append(skinMark('d3-skin-auto', '✦'));
+            notes.push(`卡面出现「${view.auto.keyword}」`);
+        }
+        const uses = view.lineUses[variant.id];
+        if (uses) {
+            option.append(skinMark('d3-skin-uses', String(uses)));
+            notes.push(`本楼有 ${uses} 句台词指定此皮肤`);
+        }
+        option.title = [...notes, '点击切换'].join(' · ');
+        options.append(option);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'd3-skin-actions';
+    if (view.scope === 'chat') {
+        const reset = button('↺', () => {
             player?.stop();
-            provider.setChatVariant(group, variant.id);
-            syncBindingsField();
-            renderLines();
-            document.dispatchEvent(new Event('d3-cast-capture'));
-            status(`本局「${group.group}」已切换为：${variant.variant}`);
-            if (event?.altKey) previewVoice(variant.id).catch(() => {});
+            provider.setChatVariant(group, null);
+            skinChanged(`「${group.group}」已恢复自动判定`);
         });
-        pill.className = 'd3-skin-pill';
-        pill.setAttribute('aria-pressed', String(resolved.voice === variant.id));
-        pill.title = (defaultId === variant.id ? '当前全局默认声线 · ' : '') + '点击切换本局声线 · Alt+点击试听';
-        pills.append(pill);
+        reset.className = 'd3-icon-button';
+        reset.title = '取消手动选择，恢复卡面匹配 / 默认皮肤';
+        reset.setAttribute('aria-label', reset.title);
+        actions.append(reset);
     }
-
-    const pinLabel = isPinnedActive ? `📌 默认: ${activeVariant.variant}` : '📌 设为默认';
-    const pinBtn = button(pinLabel, () => {
-        if (!activeVariant) return;
-        player?.stop();
-        provider.setVariantDefault(group, activeVariant.id);
-        syncBindingsField();
-        renderLines();
-        document.dispatchEvent(new Event('d3-cast-capture'));
-        status(`已将「${group.group} · ${activeVariant.variant}」设为全局默认声线`);
+    const more = button('⋯', event => {
+        event.stopPropagation();
+        openSkinMenu(group, more);
     });
-    pinBtn.className = 'd3-skin-pin';
-    pinBtn.dataset.pinned = String(isPinnedActive);
-    pinBtn.title = '将当前选中的皮肤声线设为所有新聊天的全局默认';
-    pills.append(pinBtn);
+    more.className = 'd3-icon-button';
+    more.title = '试听各皮肤 / 设为默认';
+    more.setAttribute('aria-label', group.group + '：' + more.title);
+    more.setAttribute('aria-haspopup', 'menu');
+    actions.append(more);
 
-    if (compact) {
-        item.classList.add('d3-skin-compact');
+    const meta = document.createElement('p');
+    meta.className = 'd3-skin-meta';
+    const active = group.variants.find(v => v.id === view.voice);
+    const parts = [];
+    if (view.scope === 'chat') parts.push('手动选择 · 全局生效');
+    else if (view.scope === 'context' && view.auto) parts.push(`✦ 卡面出现「${view.auto.keyword}」，自动使用${active?.variant ?? ''}`);
+    else parts.push(view.label);
+    const extra = Object.entries(view.lineUses)
+        .map(([id, count]) => `${count} 句台词指定「${group.variants.find(v => v.id === id)?.variant ?? id}」`);
+    if (extra.length) parts.push('另有 ' + extra.join('、'));
+    meta.textContent = parts.join(' · ');
+    // The pressed option already says "原皮 / 默认"; only explain other sources.
+    meta.hidden = !extra.length && (view.scope === 'base' || view.scope === 'default');
+
+    row.append(name, options, actions, meta);
+    return row;
+}
+
+function closeSkinMenu() {
+    root?.querySelector('.d3-skin-menu')?.remove();
+}
+
+function openSkinMenu(group, anchor) {
+    const wasOpen = root.querySelector('.d3-skin-menu')?.dataset.group === group.key;
+    closeSkinMenu();
+    if (wasOpen) return;
+    const view = describeSkinGroup(group, provider.bindingSettings());
+    const menu = document.createElement('div');
+    menu.className = 'd3-skin-menu';
+    menu.dataset.group = group.key;
+    menu.setAttribute('role', 'menu');
+    for (const variant of group.variants) {
+        const row = document.createElement('div');
+        row.className = 'd3-skin-menu-row';
+        const label = document.createElement('span');
+        label.textContent = variant.variant;
+        const listen = button('▶ 试听', event => {
+            event.stopPropagation();
+            previewVoice(variant.id).catch(error => status(error.message));
+        });
+        const isDefault = variant.id === view.defaultId;
+        const pin = button(isDefault ? '★ 默认' : '☆ 设为默认', event => {
+            event.stopPropagation();
+            if (isDefault) return;
+            player?.stop();
+            provider.setVariantDefault(group, variant.id);
+            closeSkinMenu();
+            skinChanged(`已将「${group.group} · ${variant.variant}」设为默认皮肤`);
+        });
+        pin.dataset.on = String(isDefault);
+        row.append(label, listen, pin);
+        menu.append(row);
     }
-    item.append(head, pills);
-    return item;
+    const tip = document.createElement('p');
+    tip.textContent = '默认皮肤在没有手动选择、卡面也没匹配时使用。设为默认会同时取消手动选择。';
+    menu.append(tip);
+    root.append(menu);
+    const box = root.getBoundingClientRect();
+    const at = anchor.getBoundingClientRect();
+    const width = menu.offsetWidth;
+    menu.style.left = Math.max(8, Math.min(at.right - box.left - width, box.width - width - 8)) + 'px';
+    const below = at.bottom - box.top + 6;
+    menu.style.top = (below + menu.offsetHeight > box.height - 8 ? at.top - box.top - menu.offsetHeight - 6 : below) + 'px';
 }
 
 function renderSkinSwitchers(segments = []) {
     if (!root || !provider) return;
+    closeSkinMenu();
     const fullBox = $('skin_groups');
     const playBox = $('play_skins');
     if (!fullBox || !playBox) return;
@@ -731,26 +884,28 @@ function renderSkinSwitchers(segments = []) {
         activeNames.some(n => matchVoiceGroup(n, [g])?.group === g) ||
         g.variants.some(v => activeVoiceIds.has(v.id)) ||
         resolveGroupVariant(g, settings).scope === 'chat';
-
     const sortedGroups = [...groups].sort((a, b) => Number(isGroupActive(b)) - Number(isGroupActive(a)));
 
-    const heading = document.createElement('div');
-    heading.className = 'd3-skin-title';
-    heading.innerHTML = '<span>多皮肤声线切换</span><small>点选切本局 · 📌 钉为全局默认</small>';
-    fullBox.append(heading);
-    for (const group of sortedGroups) {
-        fullBox.append(buildSkinGroupRow(group, settings, false));
-    }
+    const heading = (title, hint) => {
+        const head = document.createElement('div');
+        head.className = 'd3-skin-heading';
+        const strong = document.createElement('h4');
+        strong.textContent = title;
+        const small = document.createElement('small');
+        small.textContent = hint;
+        head.append(strong, small);
+        return head;
+    };
+    const legend = '★ 默认 · ✦ 卡面匹配 · 数字 = 台词指定';
+    fullBox.append(heading('多皮肤声线', legend));
+    for (const group of sortedGroups) fullBox.append(buildSkinRow(group, settings, segments));
     fullBox.hidden = false;
 
     const activeGroups = sortedGroups.filter(isGroupActive);
+    playBox.hidden = !activeGroups.length;
     if (activeGroups.length) {
-        for (const group of activeGroups) {
-            playBox.append(buildSkinGroupRow(group, settings, true));
-        }
-        playBox.hidden = false;
-    } else {
-        playBox.hidden = true;
+        playBox.append(heading('皮肤声线', legend));
+        for (const group of activeGroups) playBox.append(buildSkinRow(group, settings, segments));
     }
 }
 
@@ -930,6 +1085,7 @@ function submitTarget() {
     const chat = SillyTavern.getContext().chat ?? [];
     const index = currentTargetIndex();
     if (index < 0) return status('当前聊天还没有可提交的回复。');
+    $('submit_fold').open = true;
     try { submissions.submit(provider, chat[index], index, false); }
     catch (error) { status(error.message); }
 }
@@ -958,10 +1114,17 @@ function renderLines() {
         $('source_status').textContent += '。正文含「」，请在台词识别中启用「」。';
     }
     for (const segment of segments) {
-        const line = button((segment.speaker ?? (segment.narration ? '旁白' : '对白')) + ' · ' + segment.text,
-            safe(event => playPoint(segment, event.currentTarget, { mesid: index })));
+        const line = button('', safe(event => playPoint(segment, event.currentTarget, { mesid: index })));
         line.className = 'd3-line-play';
         line.disabled = !segment.voice;
+        const who = document.createElement('span');
+        who.className = 'd3-line-who';
+        who.textContent = segment.speaker ?? (segment.narration ? '旁白' : '对白');
+        const said = document.createElement('span');
+        said.className = 'd3-line-text';
+        said.textContent = segment.text;
+        line.append(who, said);
+        line.setAttribute('aria-label', who.textContent + ' · ' + segment.text);
         const reroll = button('↻ 重配', safe(event => playPoint(segment, event.currentTarget, { reroll: true, mesid: index })));
         reroll.className = 'd3-reroll';
         reroll.title = '换随机 Seed 重新生成这句并覆盖缓存';
@@ -970,6 +1133,9 @@ function renderLines() {
         controls.className = 'd3-line-controls';
         controls.append(line, reroll);
         const row = document.createElement('div');
+        row.dataset.d3Part = String(segment.partIndex);
+        row.dataset.narration = String(Boolean(segment.narration));
+        if (reading.mesid === index && reading.part === segment.partIndex) row.dataset.d3Reading = '';
         const label = document.createElement('small');
         label.textContent = (segment.voice ?? '静音') + ' · ' + segment.reason
             + (segment.sfx?.length ? ' · 音效 ' + segment.sfx.map(cue => cue.id).join('、') : '');
@@ -982,8 +1148,10 @@ async function playQueue(turns, mode, start = 0, options = {}) {
     const owner = provider;
     const { reroll = false, mesid = null, ...playOptions } = options;
     queue = turns;
+    queueMesid = mesid;
     nextIndex = start;
     setPlayingMessage(mesid);
+    clearReading();
     if (mode === 'stream') {
         await player.play(async function* (signal) {
             yield await owner.speech(turns.slice(start), { stream: true, signal });
@@ -1002,6 +1170,7 @@ async function playQueue(turns, mode, start = 0, options = {}) {
                     response: item.response,
                     stream: item.stream,
                     complete: () => { nextIndex = index + 1; },
+                    onStart: mesid === null ? undefined : () => markReading(mesid, turns[index]),
                     onStreamComplete: item.cacheKey
                         ? wavBlob => owner.storeCachedAudio(item.cacheKey, wavBlob)
                         : null,
@@ -1022,7 +1191,7 @@ export async function playMessage(mesid, trigger = null) {
     try {
         if (!provider.catalog.length) await provider.checkReady();
     } catch (error) {
-        status(error.message || '请先到连接测试页刷新音色。');
+        status(error.message || '请先到连接与外观页刷新音色。');
         openPanel();
         return;
     }
@@ -1042,7 +1211,7 @@ export async function playMessage(mesid, trigger = null) {
 
 export async function playText(text) {
     if (!ensureProvider()) return;
-    if (!provider.catalog.length) return status('请先到连接测试页刷新音色。');
+    if (!provider.catalog.length) return status('请先到连接与外观页刷新音色。');
     const explicit = typeof text === 'string';
     const mesid = explicit ? null : currentTargetIndex();
     const source = explicit ? text : targetText();

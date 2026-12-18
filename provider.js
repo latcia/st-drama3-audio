@@ -295,8 +295,10 @@ export class Drama3TtsProvider {
      */
     parse(text, raw) {
         const segments = parseCast(text, this.settings);
-        return this.settings.sfx?.enabled && typeof raw === 'string'
+        const withSfx = this.settings.sfx?.enabled && typeof raw === 'string'
             ? attachSfx(segments, raw, { fallback: this.settings.sfx.fallback }) : segments;
+        // partIndex ties a turn to its decorated span in the chat for reading highlight.
+        return withSfx.map((segment, partIndex) => ({ ...segment, partIndex }));
     }
 
     /** Library status from the bridge: {count, placeholders, entries, path?}. */

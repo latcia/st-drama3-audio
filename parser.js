@@ -319,12 +319,8 @@ export function resolveGroupVariant(groupObj, settings = {}, explicitVariantId =
     if (explicitVariantId && validIds.has(explicitVariantId)) {
         return { voice: explicitVariantId, reason: '预设别名', scope: 'explicit' };
     }
-    const contextText = typeof settings.contextText === 'string' ? settings.contextText.toLowerCase() : '';
-    if (contextText) {
-        const autoMatched = groupObj.variants.find(v =>
-            v.themeKeywords.some(kw => contextText.includes(kw.toLowerCase())));
-        if (autoMatched) return { voice: autoMatched.id, reason: '卡面皮肤匹配', scope: 'context' };
-    }
+    const autoMatched = contextSkinMatch(groupObj, settings.contextText);
+    if (autoMatched) return { voice: autoMatched.id, reason: '卡面皮肤匹配', scope: 'context' };
     const pinned = settings.variantDefaults?.[groupObj.key];
     if (validIds.has(pinned)) return { voice: pinned, reason: '默认皮肤预设', scope: 'default' };
     // Ignore SillyTavern initVoiceMap's automatic primary assignment (variants[0].id),
@@ -339,6 +335,57 @@ export function resolveGroupVariant(groupObj, settings = {}, explicitVariantId =
         }
     }
     return { voice: groupObj.variants[0].id, reason: '预设别名', scope: 'base' };
+}
+
+/**
+ * The first skin whose theme keyword appears in the character card text.
+ * @returns {{id: string, keyword: string} | null}
+ */
+export function contextSkinMatch(groupObj, contextText = '') {
+    const text = typeof contextText === 'string' ? contextText.toLowerCase() : '';
+    if (!text) return null;
+    for (const variant of groupObj.variants) {
+        const keyword = variant.themeKeywords.find(kw => text.includes(kw.toLowerCase()));
+        if (keyword) return { id: variant.id, keyword };
+    }
+    return null;
+}
+
+export const SKIN_SCOPE_LABELS = Object.freeze({
+    chat: '手动选择',
+    explicit: '台词指定',
+    context: '卡面匹配',
+    default: '默认皮肤',
+    host: '酒馆绑定',
+    base: '原皮',
+});
+
+/**
+ * Everything the skin capsule shows for one multi-skin character.
+ * `lineUses` counts resolved lines of this floor that play a different skin
+ * than the capsule selection, e.g. lines spoken as "星守阿狸".
+ * @param {object} groupObj Entry from voiceGroups()
+ * @param {object} settings bindingSettings()
+ * @param {{voice?: string|null}[]} segments Resolved turns of the current floor
+ */
+export function describeSkinGroup(groupObj, settings = {}, segments = []) {
+    const resolved = resolveGroupVariant(groupObj, settings);
+    const ids = new Set(groupObj.variants.map(v => v.id));
+    const pinned = settings.variantDefaults?.[groupObj.key];
+    const lineUses = {};
+    for (const segment of segments ?? []) {
+        const voice = segment?.voice;
+        if (!voice || !ids.has(voice) || voice === resolved.voice) continue;
+        lineUses[voice] = (lineUses[voice] ?? 0) + 1;
+    }
+    return {
+        voice: resolved.voice,
+        scope: resolved.scope,
+        label: resolved.voice ? SKIN_SCOPE_LABELS[resolved.scope] ?? resolved.reason : resolved.reason,
+        defaultId: ids.has(pinned) ? pinned : groupObj.variants[0]?.id ?? null,
+        auto: contextSkinMatch(groupObj, settings.contextText),
+        lineUses,
+    };
 }
 
 export function resolveCastVoice(segment, settings, catalog, hostVoice = '') {

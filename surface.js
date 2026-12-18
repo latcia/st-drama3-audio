@@ -137,7 +137,9 @@ function decorate(content, mesid) {
         const message = SillyTavern.getContext().chat?.[mesid];
         if (owner && message && !message.is_system && !message.is_user && typeof message.mes === 'string') {
             const raw = messageText(mesid);
-            const ranges = owner.parse(raw, raw).filter(part => part.clickable);
+            // Dialogue becomes clickable; other spoken parts get a plain span so
+            // playback can light them up by partIndex.
+            const ranges = owner.parse(raw, raw).filter(part => part.clickable || part.text?.trim());
             if (ranges.length) {
                 const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
                     acceptNode(node) {
@@ -156,10 +158,21 @@ function decorate(content, mesid) {
                     for (const match of matches) {
                         if (match.at < offset) continue;
                         fragment.append(text.slice(offset, match.at));
+                        if (!match.part.clickable) {
+                            const span = document.createElement('span');
+                            span.className = 'd3-read';
+                            span.dataset.d3Part = String(match.part.partIndex);
+                            span.textContent = match.needle;
+                            fragment.append(span);
+                            created.push(span);
+                            offset = match.at + match.needle.length;
+                            continue;
+                        }
                         const button = document.createElement('button');
                         button.type = 'button';
                         button.className = 'd3-inline';
                         button.dataset.d3Line = '';
+                        button.dataset.d3Part = String(match.part.partIndex);
                         button.title = '点击播放这句 · Alt + 点击换 Seed 重配';
                         button.textContent = match.needle;
                         button.addEventListener('click', event => {
